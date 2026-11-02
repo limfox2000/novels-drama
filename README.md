@@ -8,10 +8,12 @@
 
 ```bash
 pnpm install
-pnpm dev          # http://127.0.0.1:5173/drama.html
+pnpm dev          # http://127.0.0.1:5173/ （根路径自动进入工作台）
 pnpm typecheck
 pnpm build
 ```
+
+也可以直接访问单页入口 `http://127.0.0.1:5173/drama.html`。
 
 默认使用本地演示数据，不需要后端、配置或密钥。
 

@@ -10,6 +10,7 @@ export default defineConfig({
   build: {
     rollupOptions: {
       input: {
+        index: fileURLToPath(new URL('./index.html', import.meta.url)),
         drama: fileURLToPath(new URL('./drama.html', import.meta.url)),
       },
     },
