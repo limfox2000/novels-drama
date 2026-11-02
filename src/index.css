@@ -1,0 +1,181 @@
+@import "tailwindcss";
+
+/* ---- 设计令牌：冷静中性 + 靛蓝单一强调色（与 novels-studio 对齐） ---- */
+@theme {
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system,
+    BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --font-reading: "Source Han Serif SC", "Noto Serif SC", "Songti SC", SimSun, Georgia, serif;
+  --font-script: "Source Han Serif SC", "Noto Serif SC", "Songti SC", SimSun, Georgia, serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+
+  --color-brand-50: #eef2ff;
+  --color-brand-100: #e0e7ff;
+  --color-brand-200: #c7d2fe;
+  --color-brand-400: #818cf8;
+  --color-brand-500: #6366f1;
+  --color-brand-600: #4f46e5;
+  --color-brand-700: #4338ca;
+
+  --radius-control: 10px;
+  --radius-panel: 16px;
+
+  --shadow-float: 0 10px 30px -12px rgb(15 23 42 / 0.2);
+  --shadow-panel: 0 24px 64px -16px rgb(15 23 42 / 0.28);
+}
+
+:root {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  --topbar-h: 56px;
+  --rail-w: 236px;
+  --rightpanel-w: 344px;
+  --statusbar-h: 30px;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: #f8fafc;
+  color: #0f172a;
+  overflow: hidden;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+/* 剧本页：衬线 + 舒适行距 */
+.script-page {
+  font-family: var(--font-script);
+  font-size: 15px;
+  line-height: 2;
+  letter-spacing: 0.01em;
+  text-wrap: pretty;
+}
+
+/* 长文阅读：段首缩进 */
+.reading p {
+  text-indent: 2em;
+  margin: 0 0 0.85em;
+}
+
+/* 细滚动条 */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+/* 入场动画 */
+@keyframes nv-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.nv-in {
+  animation: nv-in 0.28s ease-out both;
+}
+
+@keyframes nv-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.nv-fade {
+  animation: nv-fade 0.2s ease-out both;
+}
+
+/* 画布网格纸 */
+.grid-paper {
+  background-color: #f8fafc;
+  background-image:
+    linear-gradient(to right, rgb(148 163 184 / 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(148 163 184 / 0.08) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+/* 分镜缩略图占位 */
+.shot-thumb {
+  background:
+    linear-gradient(140deg, rgb(15 23 42 / 0.06), rgb(15 23 42 / 0.02)),
+    repeating-linear-gradient(
+      45deg,
+      rgb(100 116 139 / 0.08) 0px,
+      rgb(100 116 139 / 0.08) 1px,
+      transparent 1px,
+      transparent 8px
+    );
+}
+
+/* React Flow 微调 */
+.react-flow__handle {
+  border: 2px solid #fff !important;
+}
+.react-flow__attribution {
+  font-size: 10px;
+  opacity: 0.5;
+}
+.react-flow__node {
+  cursor: grab;
+}
+.react-flow__node.dragging {
+  cursor: grabbing;
+}
+.react-flow__controls {
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+}
+.react-flow__controls-button {
+  background: #fff;
+  border-color: #e2e8f0;
+  fill: #475569;
+}
+.react-flow__controls-button:hover {
+  background: #f8fafc;
+}
+
+/* 可编辑文本的焦点态 */
+.editable {
+  border-radius: 6px;
+  outline: none;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+.editable:hover {
+  background: rgb(99 102 241 / 0.04);
+}
+.editable:focus {
+  background: rgb(99 102 241 / 0.06);
+  box-shadow: 0 0 0 2px rgb(99 102 241 / 0.18);
+}
