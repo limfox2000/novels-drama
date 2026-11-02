@@ -24,6 +24,12 @@ export default defineConfig({
     proxy: {
       // 本地 server.py（8769）；未启动时前端默认走 mock 数据
       '/api': { target: 'http://127.0.0.1:8769', changeOrigin: true },
+      // 独立的原文分析后端（8770）；生产由 nginx /novels-drama-api/ 提供
+      '/novels-drama-api': {
+        target: 'http://127.0.0.1:8770',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/novels-drama-api/, ''),
+      },
     },
   },
 });

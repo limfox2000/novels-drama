@@ -1,37 +1,72 @@
 @import "tailwindcss";
 
-/* ---- 设计令牌：冷静中性 + 靛蓝单一强调色（与 novels-studio 对齐） ---- */
+/* ============================================================
+   NOVELS DRAMA · PREVIS DECK
+   暗色电影工作台：石墨底、琥珀主光、青玉辅助光。
+   ============================================================ */
+
 @theme {
-  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system,
-    BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
-  --font-reading: "Source Han Serif SC", "Noto Serif SC", "Songti SC", SimSun, Georgia, serif;
-  --font-script: "Source Han Serif SC", "Noto Serif SC", "Songti SC", SimSun, Georgia, serif;
-  --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui,
+    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", "SimSun", Georgia,
+    serif;
+  --font-reading: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "SimSun", Georgia, serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", "Cascadia Mono", Consolas, monospace;
 
-  --color-brand-50: #eef2ff;
-  --color-brand-100: #e0e7ff;
-  --color-brand-200: #c7d2fe;
-  --color-brand-400: #818cf8;
-  --color-brand-500: #6366f1;
-  --color-brand-600: #4f46e5;
-  --color-brand-700: #4338ca;
+  --color-ink-950: #05070a;
+  --color-ink-900: #080b10;
+  --color-ink-850: #0b0f15;
+  --color-ink-800: #0f141b;
+  --color-ink-700: #161d27;
+  --color-ink-600: #222c39;
 
-  --radius-control: 10px;
-  --radius-panel: 16px;
+  /* 分区色面：冷色控制台 / 中性舞台 / 冷色检视器 / 近黑状态栏 */
+  --color-zone-deck: #090e15;
+  --color-zone-track: #0b111a;
+  --color-zone-stage: #06080b;
+  --color-zone-inspector: #0a0f15;
+  --color-zone-status: #030507;
 
-  --shadow-float: 0 10px 30px -12px rgb(15 23 42 / 0.2);
-  --shadow-panel: 0 24px 64px -16px rgb(15 23 42 / 0.28);
+  --color-bone-50: #f7f3ea;
+  --color-bone-100: #ece6d9;
+  --color-bone-200: #d3ccbd;
+  --color-bone-300: #b4ad9f;
+  --color-bone-400: #918b7f;
+  --color-bone-500: #6e6960;
+  --color-bone-600: #4e4a43;
+
+  --color-ember-200: #f8e2b8;
+  --color-ember-300: #f1ce92;
+  --color-ember-400: #e6b35e;
+  --color-ember-500: #d3963c;
+  --color-ember-600: #a9742a;
+
+  --color-jade-200: #c2f2e9;
+  --color-jade-300: #93e6d8;
+  --color-jade-400: #62cfc0;
+  --color-jade-500: #38a99b;
+
+  --color-rust-300: #e6a29a;
+  --color-rust-400: #d47b72;
+  --color-rust-500: #b45a51;
+
+  --radius-panel: 14px;
+  --radius-control: 8px;
+
+  --shadow-deck: 0 32px 90px -30px rgb(0 0 0 / 0.9);
+  --shadow-ember: 0 0 32px -10px rgb(230 179 94 / 0.45);
 }
 
 :root {
+  color-scheme: dark;
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
-  --topbar-h: 56px;
-  --rail-w: 236px;
-  --rightpanel-w: 344px;
+  --topbar-h: 64px;
+  --steptrack-h: 96px;
   --statusbar-h: 30px;
+  --inspector-w: 356px;
 }
 
 html,
@@ -42,8 +77,8 @@ body,
 }
 
 body {
-  background: #f8fafc;
-  color: #0f172a;
+  background: var(--color-ink-950);
+  color: var(--color-bone-100);
   overflow: hidden;
 }
 
@@ -54,57 +89,123 @@ select {
   font: inherit;
 }
 
-/* 剧本页：衬线 + 舒适行距 */
-.script-page {
-  font-family: var(--font-script);
-  font-size: 15px;
-  line-height: 2;
-  letter-spacing: 0.01em;
-  text-wrap: pretty;
+::selection {
+  background: rgb(230 179 94 / 0.28);
+  color: #fff8e9;
 }
 
-/* 长文阅读：段首缩进 */
-.reading p {
-  text-indent: 2em;
-  margin: 0 0 0.85em;
-}
-
-/* 细滚动条 */
+/* 暗色细滚动条 */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
-  border-radius: 4px;
+  background: rgb(236 230 217 / 0.14);
+  border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: rgb(236 230 217 / 0.24);
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 * {
   scrollbar-width: thin;
-  scrollbar-color: #cbd5e1 transparent;
+  scrollbar-color: rgb(236 230 217 / 0.16) transparent;
 }
 
-/* 入场动画 */
-@keyframes nv-in {
+/* ---------- 氛围层 ---------- */
+
+.wb-grid {
+  background-image:
+    linear-gradient(to right, rgb(236 230 217 / 0.028) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(236 230 217 / 0.028) 1px, transparent 1px);
+  background-size: 72px 72px;
+  mask-image: radial-gradient(ellipse 90% 75% at 50% 42%, black 25%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 90% 75% at 50% 42%, black 25%, transparent 100%);
+}
+
+.wb-grain {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.86' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+  opacity: 0.032;
+  mix-blend-mode: overlay;
+}
+
+.wb-scanlines {
+  background: repeating-linear-gradient(
+    to bottom,
+    rgb(255 255 255 / 0.018) 0px,
+    rgb(255 255 255 / 0.018) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+}
+
+.wb-vignette {
+  background: radial-gradient(ellipse at 50% 45%, transparent 20%, rgb(3 5 8 / 0.55) 72%, #05070a 100%);
+}
+
+/* ---------- 面板与边框 ---------- */
+
+.wb-panel {
+  background:
+    linear-gradient(155deg, rgb(158 180 204 / 0.06), rgb(158 180 204 / 0.008) 50%, rgb(255 255 255 / 0.012)),
+    rgb(11 16 23 / 0.88);
+  border: 1px solid rgb(158 180 204 / 0.16);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.045),
+    0 20px 44px -36px rgb(0 0 0 / 0.95);
+}
+
+.wb-panel-soft {
+  background: rgb(158 180 204 / 0.035);
+  border: 1px solid rgb(158 180 204 / 0.11);
+}
+
+.wb-panel-active {
+  border-color: rgb(230 179 94 / 0.42);
+  background:
+    linear-gradient(160deg, rgb(230 179 94 / 0.065), rgb(230 179 94 / 0.008) 42%, rgb(158 180 204 / 0.015)),
+    rgb(12 16 21 / 0.92);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.06),
+    0 0 54px -26px rgb(230 179 94 / 0.5);
+}
+
+.wb-rule {
+  height: 1px;
+  background: linear-gradient(to right, transparent, rgb(236 230 217 / 0.14), transparent);
+}
+
+.wb-dash {
+  background-image: linear-gradient(to right, rgb(236 230 217 / 0.22) 45%, transparent 45%);
+  background-size: 8px 1px;
+  background-repeat: repeat-x;
+}
+
+.wb-dash-y {
+  background-image: linear-gradient(to bottom, rgb(236 230 217 / 0.18) 45%, transparent 45%);
+  background-size: 1px 8px;
+  background-repeat: repeat-y;
+}
+
+/* ---------- 动效 ---------- */
+
+@keyframes wb-fade-up {
   from {
     opacity: 0;
-    transform: translateY(5px);
+    transform: translateY(10px);
   }
   to {
     opacity: 1;
     transform: none;
   }
 }
-.nv-in {
-  animation: nv-in 0.28s ease-out both;
+.wb-fade-up {
+  animation: wb-fade-up 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-@keyframes nv-fade {
+@keyframes wb-fade {
   from {
     opacity: 0;
   }
@@ -112,70 +213,126 @@ select {
     opacity: 1;
   }
 }
-.nv-fade {
-  animation: nv-fade 0.2s ease-out both;
+.wb-fade {
+  animation: wb-fade 0.24s ease-out both;
 }
 
-/* 画布网格纸 */
-.grid-paper {
-  background-color: #f8fafc;
-  background-image:
-    linear-gradient(to right, rgb(148 163 184 / 0.08) 1px, transparent 1px),
-    linear-gradient(to bottom, rgb(148 163 184 / 0.08) 1px, transparent 1px);
-  background-size: 22px 22px;
+@keyframes wb-pulse-soft {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+.wb-pulse-soft {
+  animation: wb-pulse-soft 2.4s ease-in-out infinite;
 }
 
-/* 分镜缩略图占位 */
-.shot-thumb {
-  background:
-    linear-gradient(140deg, rgb(15 23 42 / 0.06), rgb(15 23 42 / 0.02)),
-    repeating-linear-gradient(
-      45deg,
-      rgb(100 116 139 / 0.08) 0px,
-      rgb(100 116 139 / 0.08) 1px,
-      transparent 1px,
-      transparent 8px
-    );
+@keyframes wb-blink {
+  0%,
+  46% {
+    opacity: 1;
+  }
+  47%,
+  100% {
+    opacity: 0.15;
+  }
+}
+.wb-blink {
+  animation: wb-blink 1.6s steps(1, end) infinite;
 }
 
-/* React Flow 微调 */
-.react-flow__handle {
-  border: 2px solid #fff !important;
+@keyframes wb-drift {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -14px, 0);
+  }
 }
-.react-flow__attribution {
-  font-size: 10px;
-  opacity: 0.5;
-}
-.react-flow__node {
-  cursor: grab;
-}
-.react-flow__node.dragging {
-  cursor: grabbing;
-}
-.react-flow__controls {
-  border-radius: 10px;
-  overflow: hidden;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
-}
-.react-flow__controls-button {
-  background: #fff;
-  border-color: #e2e8f0;
-  fill: #475569;
-}
-.react-flow__controls-button:hover {
-  background: #f8fafc;
+.wb-drift {
+  animation: wb-drift 14s ease-in-out infinite;
 }
 
-/* 可编辑文本的焦点态 */
-.editable {
-  border-radius: 6px;
+@keyframes wb-sweep {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(220%);
+  }
+}
+.wb-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 30%, rgb(255 255 255 / 0.06) 48%, transparent 64%);
+  animation: wb-sweep 6s ease-in-out infinite;
+}
+
+@keyframes wb-rise {
+  from {
+    opacity: 0;
+    transform: translateY(16px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.wb-rise {
+  animation: wb-rise 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* 焦点环 */
+.wb-focus:focus-visible {
   outline: none;
-  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+  box-shadow:
+    0 0 0 1px rgb(5 7 10),
+    0 0 0 2px rgb(230 179 94 / 0.55);
 }
-.editable:hover {
-  background: rgb(99 102 241 / 0.04);
+
+/* 文本 */
+.wb-kicker {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 1;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  color: var(--color-bone-500);
 }
-.editable:focus {
-  background: rgb(99 102 241 / 0.06);
-  box-shadow: 0 0 0 2px rgb(99 102 241 / 0.18);
+
+.wb-title {
+  font-family: var(--font-display);
+  letter-spacing: 0.02em;
+}
+
+.wb-reading {
+  font-family: var(--font-reading);
+  line-height: 2;
+}
+
+.wb-script {
+  font-family: var(--font-reading);
+  font-size: 14px;
+  line-height: 1.95;
+  letter-spacing: 0.01em;
+}
+
+/* 扫描光带（步骤轨道用） */
+.wb-track-glow {
+  background: linear-gradient(90deg, rgb(230 179 94 / 0), rgb(230 179 94 / 0.65), rgb(230 179 94 / 0));
+}
+
+/* 隐藏滚动条但可滚动（步骤轨道） */
+.wb-no-scrollbar {
+  scrollbar-width: none;
+}
+.wb-no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
