@@ -12,15 +12,12 @@ import {
 import { cx } from '@/components/ui/utils';
 import type { CastingCharacter, CharacterStage, GeneratedCharacterImage, VisualProfile } from '@/services/dramaApi';
 import {
-  bindProjectDir,
-  downloadBlob,
   ensureDirPermission,
-  fsSupported,
   getProjectDir,
-  pickProjectDir,
   PROJECT_FOLDER_LAYOUT,
   readFileFromDir,
   saveFileToDir,
+  type ProjectDirHandle,
 } from '@/services/localImageStore';
 import { Modal } from '../Modal';
 import { FrameMarks, HudLabel, Silhouette, Tag } from '../ui';
@@ -49,6 +46,9 @@ const VISUAL_FIELDS: Array<[keyof VisualProfile & string, string]> = [
 export function CharacterDialog({
   character,
   projectId,
+  folderName,
+  needsPermission,
+  onRequestFolder,
   onGenerateImage,
   onGenerated,
   onClose,
@@ -56,11 +56,10 @@ export function CharacterDialog({
 }: {
   character: CastingCharacter;
   projectId: string;
-  onGenerateImage: (
-    projectId: string,
-    characterId: string,
-    body?: { prompt?: string; negativePrompt?: string; size?: string },
-  ) => Promise<GeneratedCharacterImage>;
+  folderName: string | null;
+  needsPermission: boolean;
+  onRequestFolder: () => Promise<ProjectDirHandle>;
+  onGenerateImage: (characterId: string) => Promise<GeneratedCharacterImage>;
   onGenerated?: () => void;
   onClose: () => void;
   onNotify: (message: string) => void;
@@ -68,7 +67,7 @@ export function CharacterDialog({
   const role = ROLE_META[character.role];
   const visual = character.visual;
   const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [savedDirName, setSavedDirName] = useState<string | null>(null);
+  const [savedDirName, setSavedDirName] = useState<string | null>(folderName);
   const [generating, setGenerating] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
   const localFileName = `${character.id}.png`;
@@ -82,7 +81,10 @@ export function CharacterDialog({
       const blob = await readFileFromDir(dir, PROJECT_FOLDER_LAYOUT.characterImage(character.id));
       if (!cancelled && blob) {
         setSavedDirName(dir.name);
-        setImageUrl(URL.createObjectURL(blob));
+        setImageUrl((previous) => {
+          if (previous) URL.revokeObjectURL(previous);
+          return URL.createObjectURL(blob);
+        });
       }
     })().catch(() => undefined);
     return () => {
@@ -105,31 +107,18 @@ export function CharacterDialog({
     setGenerating(true);
     setGenError(null);
     try {
-      // 先确定项目绑定的本地文件夹（文件夹选择器必须在点击手势内弹出）
-      let dir = await getProjectDir(projectId);
-      if (fsSupported() && (!dir || !(await ensureDirPermission(dir)))) {
-        try {
-          dir = await pickProjectDir();
-          await bindProjectDir(projectId, dir);
-        } catch {
-          onNotify('已取消选择本地文件夹，未生成');
-          setGenerating(false);
-          return;
-        }
-      }
-      const result = await onGenerateImage(projectId, character.id);
-      if (dir) {
-        await saveFileToDir(dir, PROJECT_FOLDER_LAYOUT.characterImage(character.id), result.blob);
-        setSavedDirName(dir.name);
-      } else {
-        downloadBlob(result.blob, localFileName);
-      }
+      // 权限申请与文件夹解析必须在用户点击手势内完成；失败时明确报错，不静默转下载。
+      const dir = await onRequestFolder();
+      const result = await onGenerateImage(character.id);
+      await saveFileToDir(dir, PROJECT_FOLDER_LAYOUT.characterImage(character.id), result.blob);
+      setSavedDirName(dir.name);
       setImageUrl((previous) => {
         if (previous) URL.revokeObjectURL(previous);
         return URL.createObjectURL(result.blob);
       });
-      const where = dir ? `本地 ${dir.name}/images/${localFileName}` : '浏览器下载目录';
-      onNotify(`参考图已保存到${where}（${Math.round(result.latencyMs / 1000)} 秒）`);
+      onNotify(
+        `参考图已保存到本地 ${dir.name}/images/${localFileName}（${Math.round(result.latencyMs / 1000)} 秒）`,
+      );
       onGenerated?.();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -232,7 +221,7 @@ export function CharacterDialog({
             <MetaRow label="视觉定稿" value={visual ? `${visual.dimensionCount ?? 0} 个维度` : '缺失'} />
             <MetaRow
               label="参考图"
-              value={savedDirName ? `本地 ${savedDirName}` : imageUrl ? '已保存本地' : '0（未生成）'}
+              value={imageUrl ? `本地 ${savedDirName ?? ''}` : '0（未生成）'}
             />
           </div>
 
@@ -259,9 +248,11 @@ export function CharacterDialog({
           <div className="mt-4 flex items-start gap-2 rounded-[6px] border border-bone-100/[0.07] bg-white/[0.015] p-2.5 text-[10.5px] leading-5 text-bone-400">
             <ScanFace className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ember-400/60" />
             <span>
-              {imageUrl
-                ? '参考图已保存在你的本地文件夹，服务器不保留图片；重新生成会覆盖同名文件。'
-                : '点击底部「生成参考图」：首次会请你选择一个本地文件夹，之后生成的图直接落到该文件夹，不经过服务器存储。'}
+              {needsPermission
+                ? '本地文件夹权限已失效，生成前会请你重新授权。'
+                : imageUrl
+                  ? '参考图已保存在本地文件夹，服务器不保留图片；重新生成会覆盖同名文件。'
+                  : '点击底部「生成参考图」：服务器只做生图中转，图片直接写入当前项目的本地文件夹。'}
             </span>
           </div>
         </aside>
@@ -366,7 +357,7 @@ export function CharacterDialog({
                 <Fingerprint className="mx-auto h-5 w-5 text-ember-400/60" strokeWidth={1.3} />
                 <p className="mt-2 text-[10.5px] text-ember-200/90">这一轮没有获得形象定稿</p>
                 <p className="mx-auto mt-1 max-w-[420px] text-[9px] leading-4 text-bone-500">
-                  采证档案仍然可用；重新运行分析会复用已完成的逐段断点，只为缺失人物补齐定稿。
+                  采证档案仍然可用；重新运行分析会从零开始，生成完整的人物档案。
                 </p>
               </div>
             )}

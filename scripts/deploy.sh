@@ -69,6 +69,9 @@ REMOTE_USER="$("${SSH[@]}" 'id -un')"
 REMOTE_GROUP="$("${SSH[@]}" 'id -gn')"
 "${SSH[@]}" "sudo -n install -d -m 755 -o '$REMOTE_USER' -g '$REMOTE_GROUP' '$API_APP_DIR' && \
   sudo -n install -d -m 700 -o '$REMOTE_USER' -g '$REMOTE_GROUP' '$API_DATA_DIR'"
+# 项目数据只保存在浏览器本地：清空旧服务器项目/任务目录，只保留配置与运行期临时目录。
+"${SSH[@]}" "rm -rf '$API_DATA_DIR/projects' '$API_DATA_DIR/jobs' '$API_DATA_DIR/tmp' && \
+  install -d -m 700 '$API_DATA_DIR/tmp'"
 "${SCP[@]}" drama_api.py "$TARGET:$API_APP_DIR/drama_api.py"
 # 已移除访问口令；清理旧版本留下的 api.env（其中曾保存口令）
 "${SSH[@]}" "rm -f '$API_APP_DIR/api.env'"
@@ -109,7 +112,7 @@ echo "==> 5/6 配置 nginx /novels-drama-api/ 路由"
   sudo -n tee /etc/nginx/snippets/novels-drama-api.conf >/dev/null" <<NGINX
 # novels-drama 独立分析后端（由 scripts/deploy.sh 管理）
 location /novels-drama-api/ {
-    client_max_body_size 24m;
+    client_max_body_size 64m;
     proxy_pass http://127.0.0.1:$API_PORT/;
     proxy_http_version 1.1;
     proxy_set_header Host \$host;
@@ -172,9 +175,8 @@ print(f"nginx route installed (backup: {backup})")
 PY
 )"
 echo "    $NGINX_RESULT"
-case "$NGINX_RESULT" in
-  *installed*) "${SSH[@]}" "sudo -n systemctl reload nginx" ;;
-esac
+# 无论路由是否首次插入，snippet 内容都可能已变化（例如请求体上限）：每次都校验并重载。
+"${SSH[@]}" "sudo -n nginx -t && sudo -n systemctl reload nginx"
 
 echo "==> 6/6 冒烟"
 # 前端资产
@@ -192,7 +194,28 @@ code=$(curl -sk -o /dev/null -w '%{http_code}' "$API_HEALTH")
 [ "$code" = "200" ] || { echo "✗ API 健康检查失败: $API_HEALTH (HTTP $code)"; exit 1; }
 CONFIG_CODE=$(curl -sk -o /dev/null -w '%{http_code}' "$ORIGIN/novels-drama-api/api/drama/model-config")
 [ "$CONFIG_CODE" = "200" ] || { echo "✗ 配置接口应返回 200，实际 $CONFIG_CODE"; exit 1; }
-echo "    API health → 200 · 配置 → 200（无访问口令）"
+OLD_PROJECTS_CODE=$(curl -sk -o /dev/null -w '%{http_code}' "$ORIGIN/novels-drama-api/api/drama/projects")
+[ "$OLD_PROJECTS_CODE" = "404" ] || { echo "✗ 旧项目接口应已删除，实际 HTTP $OLD_PROJECTS_CODE"; exit 1; }
+echo "    API health → 200 · 配置 → 200 · 旧 /projects → 404"
+
+# 服务器只允许保留 config/ 与运行期 tmp/；健康检查必须是 stateless。
+"${SSH[@]}" "python3 - '$API_PORT' '$API_DATA_DIR'" <<'PY'
+import json
+import sys
+import urllib.request
+from pathlib import Path
+
+port, data_dir = sys.argv[1], Path(sys.argv[2])
+with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/drama/health", timeout=10) as response:
+    health = json.loads(response.read().decode("utf-8"))
+assert health.get("mode") == "stateless", health
+assert health.get("storage") == "local-folder", health
+assert "projects" not in health, health
+assert (data_dir / "config" / "model-config.json").exists(), "model config missing"
+entries = sorted(item.name for item in data_dir.iterdir())
+assert entries == ["config", "tmp"], f"unexpected server data: {entries}"
+print("    server: stateless · 仅 config/ + tmp/")
+PY
 
 # 校验双 profile 结构与密钥打码
 "${SSH[@]}" "python3 - '$API_PORT'" <<'PY'

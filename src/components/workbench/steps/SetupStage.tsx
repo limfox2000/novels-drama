@@ -29,7 +29,14 @@ import {
   type ModelConfig,
   type SourceData,
 } from '@/services/dramaApi';
-import { STYLE_PRESETS, styleLabelOf } from '@/services/stylePresets';
+import {
+  STYLE_GROUPS,
+  STYLE_PROMPT_LIMIT,
+  composeStyle,
+  isComposedStyle,
+  parseStyle,
+  styleLabelOf,
+} from '@/services/stylePresets';
 import { STEP_MAP } from '../pipeline';
 import { ActionButton, HudLabel, Panel, Tag } from '../ui';
 import {
@@ -272,7 +279,7 @@ export function SetupStage({
             <div className="mt-6 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-bone-100/[0.06] pt-4">
               <span className="flex items-center gap-1.5 text-[9px] text-bone-500">
                 <CheckCircle2 className="h-3 w-3 text-jade-400/70" />
-                原文只在服务端项目目录
+                原文只在本地项目文件夹
               </span>
               <span className="flex items-center gap-1.5 text-[9px] text-bone-500">
                 <CheckCircle2 className="h-3 w-3 text-jade-400/70" />
@@ -478,64 +485,152 @@ function StyleBar({
   onSave: (style: string) => Promise<void>;
 }) {
   const [draft, setDraft] = useState(project.imageStyle ?? '');
+  const [customDraft, setCustomDraft] = useState(project.imageStyle ?? '');
+  const [customOpen, setCustomOpen] = useState(
+    () => draft.trim() !== '' && !isComposedStyle(draft),
+  );
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    setDraft(project.imageStyle ?? '');
+    const value = project.imageStyle ?? '';
+    setDraft(value);
+    setCustomDraft(value);
+    setCustomOpen(value.trim() !== '' && !isComposedStyle(value));
   }, [project.id, project.imageStyle]);
 
   const apply = async (value: string) => {
-    setDraft(value);
+    const next = value.trim();
+    setDraft(next);
     setSaving(true);
     try {
-      await onSave(value);
+      await onSave(next);
     } finally {
       setSaving(false);
     }
   };
 
-  const customActive = draft !== '' && !STYLE_PRESETS.some((preset) => preset.prompt === draft);
+  const selection = parseStyle(draft);
+
+  const toggle = (groupId: (typeof STYLE_GROUPS)[number]['id'], presetId: string) => {
+    const next = { ...selection };
+    if (next[groupId] === presetId) delete next[groupId];
+    else next[groupId] = presetId;
+    setCustomOpen(false);
+    void apply(composeStyle(next));
+  };
+
+  const applyCustom = () => {
+    setCustomDraft(customDraft.slice(0, STYLE_PROMPT_LIMIT));
+    void apply(customDraft);
+  };
 
   return (
-    <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-[8px] border border-bone-100/[0.08] bg-white/[0.015] px-3.5 py-2.5">
-      <span className="font-mono text-[8.5px] tracking-[0.16em] text-bone-500">统一画风</span>
-      <span className="rounded-[4px] border border-jade-400/25 bg-jade-400/[0.05] px-1.5 py-0.5 font-mono text-[8.5px] text-jade-300">
-        {styleLabelOf(draft)}
-      </span>
-      <div className="flex flex-wrap gap-1.5">
-        {STYLE_PRESETS.map((preset) => {
-          const selected = draft === preset.prompt;
-          return (
+    <div className="mt-3 rounded-[8px] border border-bone-100/[0.08] bg-white/[0.015] px-3.5 py-3">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
+        <span className="font-mono text-[8.5px] tracking-[0.16em] text-bone-500">统一画风</span>
+        <span className="rounded-[4px] border border-jade-400/25 bg-jade-400/[0.05] px-1.5 py-0.5 font-mono text-[8.5px] text-jade-300">
+          {styleLabelOf(draft)}
+        </span>
+        {draft.trim() !== '' && (
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => {
+              setCustomOpen(false);
+              void apply('');
+            }}
+            className="wb-focus rounded-[5px] border border-bone-100/[0.09] px-2 py-0.5 text-[9.5px] text-bone-500 transition-colors hover:border-bone-100/25 hover:text-bone-200 disabled:opacity-50"
+          >
+            恢复默认
+          </button>
+        )}
+        {saving && <Loader2 className="h-3 w-3 animate-spin text-ember-300/70" />}
+      </div>
+
+      <div className="mt-2.5 space-y-1.5">
+        {STYLE_GROUPS.map((group) => (
+          <div key={group.id} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span
+              title={group.hint}
+              className="w-[52px] shrink-0 font-mono text-[8.5px] tracking-[0.08em] text-bone-500"
+            >
+              {group.label}
+            </span>
+            {group.presets.map((preset) => {
+              const selected = selection[group.id] === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={saving}
+                  title={`${preset.label}${selected ? '（再次点击取消）' : ''}`}
+                  onClick={() => toggle(group.id, preset.id)}
+                  className={cx(
+                    'wb-focus rounded-[5px] border px-2 py-1 text-[10px] transition-colors disabled:opacity-50',
+                    selected
+                      ? 'border-ember-400/40 bg-ember-400/[0.08] text-ember-200'
+                      : 'border-bone-100/[0.09] text-bone-400 hover:border-bone-100/25 hover:text-bone-200',
+                  )}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-2.5 border-t border-bone-100/[0.06] pt-2.5">
+        {customOpen ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              value={customDraft}
+              maxLength={STYLE_PROMPT_LIMIT}
+              onChange={(event) => setCustomDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') applyCustom();
+                if (event.key === 'Escape') setCustomOpen(false);
+              }}
+              placeholder="自由描述画风（英文更佳），覆盖上面的组合"
+              className="wb-focus h-7 min-w-[260px] flex-1 rounded-[5px] border border-ember-400/35 bg-ink-950/55 px-2.5 text-[10.5px] text-bone-100 outline-none transition-colors placeholder:text-bone-500/50"
+            />
             <button
-              key={preset.label}
               type="button"
               disabled={saving}
-              onClick={() => void apply(selected ? '' : preset.prompt)}
-              className={cx(
-                'wb-focus rounded-[5px] border px-2 py-1 text-[10px] transition-colors disabled:opacity-50',
-                selected
-                  ? 'border-ember-400/40 bg-ember-400/[0.08] text-ember-200'
-                  : 'border-bone-100/[0.09] text-bone-400 hover:border-bone-100/25 hover:text-bone-200',
-              )}
+              onClick={applyCustom}
+              className="wb-focus h-7 rounded-[5px] border border-ember-400/35 px-2.5 text-[10px] text-ember-200 transition-colors hover:bg-ember-400/[0.08] disabled:opacity-50"
             >
-              {preset.label}
+              应用
             </button>
-          );
-        })}
+            <button
+              type="button"
+              onClick={() => setCustomOpen(false)}
+              className="wb-focus h-7 rounded-[5px] border border-bone-100/[0.09] px-2.5 text-[10px] text-bone-500 transition-colors hover:text-bone-200"
+            >
+              收起
+            </button>
+            <span className="font-mono text-[8px] text-bone-500">
+              {customDraft.length}/{STYLE_PROMPT_LIMIT}
+            </span>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setCustomDraft(draft);
+                setCustomOpen(true);
+              }}
+              className="wb-focus rounded-[5px] border border-bone-100/[0.09] px-2 py-1 text-[10px] text-bone-400 transition-colors hover:border-bone-100/25 hover:text-bone-200"
+            >
+              自由描述画风…
+            </button>
+            <span className="text-[9px] text-bone-500">
+              四个维度均可留空；全部留空使用默认 2D 动画。修改后重新生成参考图生效。
+            </span>
+          </div>
+        )}
       </div>
-      {customActive && (
-        <input
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') void apply(draft);
-          }}
-          onBlur={() => void apply(draft)}
-          placeholder="自定义画风描述（英文更佳），回车保存"
-          className="wb-focus h-7 min-w-[240px] flex-1 rounded-[5px] border border-ember-400/35 bg-ink-950/55 px-2.5 text-[10.5px] text-bone-100 outline-none transition-colors placeholder:text-bone-500/50"
-        />
-      )}
-      {saving && <Loader2 className="h-3 w-3 animate-spin text-ember-300/70" />}
     </div>
   );
 }
@@ -832,9 +927,9 @@ function AnalysisLaunch({
           />
           <PlanRow
             icon={<Clock3 className="h-3 w-3" />}
-            label="断点与失败"
-            value="每段完成即写断点"
-            detail="中断后重跑会复用已完成分段；单段失败不会立刻中断整本书。"
+            label="失败处理"
+            value="单段失败不中断全书"
+            detail="已完成分段只保留在本次运行内；重新运行会从零开始。"
           />
         </div>
 
@@ -941,7 +1036,7 @@ function JobTerminalBanner({
         </div>
         <p className="mt-1 text-[10px] leading-4 text-bone-400">
           {job.error || job.detail}
-          {job.status !== 'failed' && ' 已完成的分段断点会在重新分析时复用。'}
+          {job.status !== 'failed' && ' 重跑分析会从零开始处理全部分段。'}
         </p>
       </div>
       <button
@@ -1031,7 +1126,7 @@ function AnalysisRunning({ job, onCancel }: { job: DramaJob; onCancel: () => voi
           <HudLabel>UNIT MAP</HudLabel>
           <div className="flex flex-wrap items-center gap-3 font-mono text-[7px] text-bone-500">
             <LegendDot status="done" label="完成" />
-            <LegendDot status="cached" label="断点复用" />
+            <LegendDot status="cached" label="本次缓存" />
             <LegendDot status="running" label="进行中" />
             <LegendDot status="pending" label="等待" />
             <LegendDot status="failed" label="失败" />

@@ -1,11 +1,16 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Clapperboard,
   Clock3,
+  Copy,
   FileText,
+  Image as ImageIcon,
   Layers,
   Loader2,
   MessageSquare,
@@ -539,7 +544,7 @@ function JobTerminalBanner({ job, onRetry }: { job: ScreenplayJob; onRetry: () =
         </div>
         <p className="mt-1 text-[10px] leading-4 text-bone-400">
           {job.error || job.detail}
-          {job.status !== 'failed' && ' 已完成的规划段与场次断点会在重新改编时复用。'}
+          {job.status !== 'failed' && ' 重跑改编会从零开始生成规划段与场次。'}
         </p>
       </div>
       <button
@@ -580,6 +585,33 @@ function ScreenplayBoard({
   const warnings = screenplay.warnings ?? [];
   const shownWarnings = showAllWarnings ? warnings : warnings.slice(0, 4);
   const stats = screenplay.stats;
+
+  // 每场一个标签页：只渲染当前场，避免整本剧本堆成一页。
+  const [activeSceneId, setActiveSceneId] = useState<string | null>(scenes[0]?.id ?? null);
+  const activeIndex = Math.max(0, scenes.findIndex((scene) => scene.id === activeSceneId));
+  const activeScene = scenes[activeIndex] ?? scenes[0];
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  useEffect(() => {
+    if (scenes.length === 0) {
+      if (activeSceneId !== null) setActiveSceneId(null);
+      return;
+    }
+    if (!scenes.some((scene) => scene.id === activeSceneId)) {
+      setActiveSceneId(scenes[0].id);
+    }
+  }, [scenes, activeSceneId]);
+
+  useEffect(() => {
+    if (activeSceneId) {
+      tabRefs.current[activeSceneId]?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [activeSceneId]);
+
+  const moveScene = (delta: number) => {
+    const next = Math.min(scenes.length - 1, Math.max(0, activeIndex + delta));
+    if (next !== activeIndex) setActiveSceneId(scenes[next].id);
+  };
 
   return (
     <div className="mt-6 space-y-5">
@@ -646,16 +678,110 @@ function ScreenplayBoard({
         )}
       </Panel>
 
-      {scenes.map((scene) => (
-        <SceneCard
-          key={scene.id}
-          scene={scene}
-          busy={activeSceneBusy(scene.id)}
-          jobRunning={jobRunning}
-          onApprove={(approved) => onApproveScene(scene.id, approved)}
-          onRegenerate={() => onRegenerateScene(scene.id)}
-        />
-      ))}
+      <div>
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <HudLabel>SCENE TABS</HudLabel>
+            <p className="mt-1 text-[10px] leading-4 text-bone-500">
+              每场一个标签页；批准与重写只作用于当前场。
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => moveScene(-1)}
+              disabled={activeIndex <= 0}
+              aria-label="上一场"
+              className="wb-focus flex h-7 w-7 items-center justify-center rounded-[5px] border border-bone-100/10 text-bone-400 transition-colors hover:border-ember-400/30 hover:text-ember-200 disabled:cursor-not-allowed disabled:opacity-30"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <span className="min-w-[52px] text-center font-mono text-[10px] text-bone-400">
+              {activeScene ? activeIndex + 1 : 0} / {scenes.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => moveScene(1)}
+              disabled={activeIndex >= scenes.length - 1}
+              aria-label="下一场"
+              className="wb-focus flex h-7 w-7 items-center justify-center rounded-[5px] border border-bone-100/10 text-bone-400 transition-colors hover:border-ember-400/30 hover:text-ember-200 disabled:cursor-not-allowed disabled:opacity-30"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="剧本场次"
+          className="mt-2.5 flex gap-1.5 overflow-x-auto rounded-[8px] border border-bone-100/[0.07] bg-ink-950/30 p-1.5"
+        >
+          {scenes.map((scene) => {
+            const selected = scene.id === activeScene?.id;
+            const busy = activeSceneBusy(scene.id);
+            return (
+              <button
+                key={scene.id}
+                ref={(element) => {
+                  tabRefs.current[scene.id] = element;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => setActiveSceneId(scene.id)}
+                className={cx(
+                  'wb-focus flex shrink-0 items-center gap-2 rounded-[6px] border px-2.5 py-1.5 text-left transition-colors',
+                  selected
+                    ? 'border-ember-400/35 bg-ember-400/[0.09]'
+                    : 'border-transparent hover:border-bone-100/10 hover:bg-white/[0.02]',
+                )}
+              >
+                <span
+                  className={cx(
+                    'font-mono text-[8px] tracking-[0.12em]',
+                    selected ? 'text-ember-300' : 'text-bone-500',
+                  )}
+                >
+                  {String(scene.index).padStart(2, '0')}
+                </span>
+                <span
+                  className={cx(
+                    'max-w-[140px] truncate text-[11px]',
+                    selected ? 'text-bone-100' : 'text-bone-400',
+                  )}
+                >
+                  {scene.title}
+                </span>
+                {busy ? (
+                  <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin text-ember-300" />
+                ) : scene.status === 'approved' ? (
+                  <Check className="h-2.5 w-2.5 shrink-0 text-jade-300" />
+                ) : scene.error ? (
+                  <AlertTriangle className="h-2.5 w-2.5 shrink-0 text-rust-300" />
+                ) : (
+                  <span className="h-1 w-1 shrink-0 rounded-full bg-bone-500/40" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="mt-3" role="tabpanel">
+          {activeScene ? (
+            <SceneCard
+              scene={activeScene}
+              busy={activeSceneBusy(activeScene.id)}
+              jobRunning={jobRunning}
+              onApprove={(approved) => onApproveScene(activeScene.id, approved)}
+              onRegenerate={() => onRegenerateScene(activeScene.id)}
+            />
+          ) : (
+            <Panel className="px-6 py-16 text-center text-[11px] text-bone-500">
+              还没有场次；重新改编后会按场生成标签页。
+            </Panel>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -703,6 +829,7 @@ function SceneCard({
               ))}
             </div>
           )}
+          <SceneSetting scene={scene} />
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span className="hidden font-mono text-[8px] text-bone-500/70 sm:inline">
@@ -744,6 +871,78 @@ function SceneCard({
         </div>
       )}
     </Panel>
+  );
+}
+
+function SceneSetting({ scene }: { scene: ScreenplayScene }) {
+  const [open, setOpen] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'done' | 'error'>('idle');
+  const description = scene.description ?? '';
+  const prompt = scene.imagePrompt ?? '';
+
+  if (!description && !prompt) {
+    return (
+      <p className="mt-2 font-mono text-[9px] text-bone-500/70">
+        旧版场次：重新改编后生成场景描述与空镜提示词。
+      </p>
+    );
+  }
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setCopyState('done');
+    } catch {
+      setCopyState('error');
+    }
+    window.setTimeout(() => setCopyState('idle'), 1600);
+  };
+
+  return (
+    <div className="mt-2.5 max-w-[720px]">
+      {description && (
+        <div className="border-l-2 border-ember-400/25 pl-3">
+          <div className="font-mono text-[8px] tracking-[0.16em] text-bone-500">SCENE DESCRIPTION · 场景描述</div>
+          <p className="mt-1 font-reading text-[11.5px] leading-5 text-bone-300">{description}</p>
+        </div>
+      )}
+
+      {prompt && (
+        <div className="mt-2 overflow-hidden rounded-[7px] border border-ember-400/15 bg-ember-400/[0.025]">
+          <div className="flex items-center gap-2 px-3 py-2">
+            <ImageIcon className="h-3 w-3 shrink-0 text-ember-400/70" strokeWidth={1.5} />
+            <button
+              type="button"
+              onClick={() => setOpen((value) => !value)}
+              className="wb-focus flex min-w-0 flex-1 items-center gap-1.5 text-left font-mono text-[8.5px] tracking-[0.14em] text-bone-500 transition-colors hover:text-bone-200"
+            >
+              EMPTY PLATE PROMPT · 空镜提示词
+              <ChevronDown className={cx('h-2.5 w-2.5 transition-transform', open && 'rotate-180')} />
+            </button>
+            <span className="hidden font-mono text-[8px] text-bone-500/60 sm:inline">不含人物 · 可直接生图</span>
+            <button
+              type="button"
+              onClick={() => void copy()}
+              className="wb-focus flex shrink-0 items-center gap-1 font-mono text-[9px] text-bone-500 transition-colors hover:text-ember-300"
+            >
+              {copyState === 'done' ? <Check className="h-3 w-3 text-jade-300" /> : <Copy className="h-3 w-3" />}
+              {copyState === 'done' ? '已复制' : copyState === 'error' ? '复制失败' : '复制'}
+            </button>
+          </div>
+          {open && (
+            <div className="border-t border-bone-100/[0.06] px-3 py-2.5">
+              <p className="font-mono text-[10.5px] leading-5 text-bone-200">{prompt}</p>
+              {scene.negativePrompt && (
+                <div className="mt-2 border-t border-bone-100/[0.05] pt-2">
+                  <div className="font-mono text-[8px] tracking-[0.14em] text-bone-500">NEGATIVE</div>
+                  <p className="mt-1 font-mono text-[10px] leading-5 text-bone-500">{scene.negativePrompt}</p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

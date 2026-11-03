@@ -249,7 +249,7 @@ export function Inspector({
                     <AnalysisRow label="模型调用" value={String(report.stats.calls)} />
                     <AnalysisRow label="Tokens" value={formatChars(report.stats.promptTokens + report.stats.completionTokens)} />
                     <AnalysisRow label="用时" value={formatDuration(report.stats.elapsedMs)} />
-                    <AnalysisRow label="断点复用" value={String(report.stats.cachedUnits)} />
+                    <AnalysisRow label="本次缓存" value={String(report.stats.cachedUnits)} />
                     <AnalysisRow label="完成时间" value={formatDateTime(report.createdAt)} />
                     <AnalysisRow label="警告" value={String(report.warnings.length)} />
                   </div>

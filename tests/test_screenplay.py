@@ -163,6 +163,11 @@ class MergePlannedScenesTests(unittest.TestCase):
 class NormalizeWriteResultTests(unittest.TestCase):
     def test_acts_normalization(self):
         raw = {
+            "scene": {
+                "description": "客栈大堂，油灯昏黄，木桌散落。",
+                "imagePrompt": "dimly lit inn hall, wooden beams, warm lantern light",
+                "negativePrompt": "text, logo",
+            },
             "acts": [
                 {
                     "heading": "进门",
@@ -180,8 +185,13 @@ class NormalizeWriteResultTests(unittest.TestCase):
                 {"nonsense": True},
             ]
         }
-        acts, warnings = api.normalize_write_result(raw, KNOWN)
+        acts, scene_info, warnings = api.normalize_write_result(raw, KNOWN)
         self.assertEqual(len(acts), 1)
+        # 场级场景描述与空镜提示词原样解析（画风在落盘前再合成）
+        self.assertEqual(scene_info["description"], "客栈大堂，油灯昏黄，木桌散落。")
+        self.assertIn("inn hall", scene_info["imagePrompt"])
+        self.assertEqual(scene_info["negativePrompt"], "text, logo")
+        self.assertFalse(any("场景描述" in w for w in warnings))
         act = acts[0]
         self.assertEqual(act["index"], 1)
         self.assertEqual(act["action"], ["李逍遥推门而入。"])
@@ -198,8 +208,29 @@ class NormalizeWriteResultTests(unittest.TestCase):
 
     def test_heading_fallback(self):
         raw = {"acts": [{"action": ["他站着。"], "dialogue": []}]}
-        acts, _ = api.normalize_write_result(raw, KNOWN)
+        acts, scene_info, warnings = api.normalize_write_result(raw, KNOWN)
         self.assertEqual(acts[0]["heading"], "第 1 幕")
+        # 缺少 scene 对象时优雅降级并告警
+        self.assertEqual(scene_info, {"description": "", "imagePrompt": "", "negativePrompt": ""})
+        self.assertTrue(any("场景描述" in w for w in warnings))
+
+
+class ComposeSceneSettingTests(unittest.TestCase):
+    def test_style_and_negative_base(self):
+        info = api.compose_scene_setting(
+            {"description": "雨夜长街。", "imagePrompt": "rainy street at night, neon signs", "negativePrompt": "text"},
+            "1990s Hong Kong cinema style",
+        )
+        self.assertTrue(info["imagePrompt"].startswith("1990s Hong Kong cinema style. rainy street"))
+        self.assertIn("silhouettes", info["negativePrompt"])
+        # 模型自带 negative 与底线重复的 text 只保留一次
+        self.assertEqual(info["negativePrompt"].lower().split(", ").count("text"), 1)
+
+    def test_missing_prompt_drops_negative(self):
+        info = api.compose_scene_setting({"description": "空场。"}, "style")
+        self.assertEqual(info["description"], "空场。")
+        self.assertEqual(info["imagePrompt"], "")
+        self.assertEqual(info["negativePrompt"], "")
 
 
 class BuildSceneRecordsTests(unittest.TestCase):
@@ -230,6 +261,8 @@ class BuildSceneRecordsTests(unittest.TestCase):
         self.assertIn("内景", scene["slug"])
         self.assertEqual(scene["status"], "draft")
         self.assertEqual(scene["acts"], [])
+        self.assertEqual(scene["description"], "")
+        self.assertEqual(scene["imagePrompt"], "")
         self.assertEqual(len(scene["textHash"]), 16)
 
 

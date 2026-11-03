@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, FolderOpen, Loader2, RotateCcw } from 'lucide-react';
 import { Ambient } from '@/components/workbench/Ambient';
 import { TopBar } from '@/components/workbench/TopBar';
 import { StepTrack } from '@/components/workbench/StepTrack';
@@ -31,9 +32,11 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [importMode, setImportMode] = useState<'import' | 'new'>('import');
   const [selectedCharacter, setSelectedCharacter] = useState<CastingCharacter | null>(null);
   const [imageVersion, setImageVersion] = useState(0);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [folderBusy, setFolderBusy] = useState(false);
   const toastSeq = useRef(0);
   const toastTimer = useRef<number | undefined>(undefined);
   const server = useDramaServer();
@@ -116,11 +119,15 @@ export default function App() {
       return {
         ...EMPTY_PROJECT,
         subtitle:
-          server.online === false
-            ? '分析服务未连接'
-            : server.loading
-              ? '正在连接分析服务'
-              : '草稿 · 等待导入原文',
+          server.needsPermission
+            ? '本地文件夹待授权'
+            : server.folderMissing
+              ? '本地文件夹已断开'
+              : server.online === false
+                ? '分析服务未连接 · 本地可浏览'
+                : server.loading
+                  ? '正在读取本地项目'
+                  : '草稿 · 等待导入原文',
       };
     }
     const source = server.source;
@@ -133,14 +140,27 @@ export default function App() {
         ? `分析中 · ${server.job?.progress ?? 0}%`
         : source
           ? `${source.chapters.length} 章 · ${formatChars(source.charCount)} 字${report ? ' · 已分析' : ''}`
-          : server.online === false
-            ? '分析服务未连接'
-            : '草稿 · 等待导入原文',
+          : server.needsPermission
+            ? '本地文件夹待授权'
+            : server.folderMissing
+              ? '本地文件夹已断开'
+              : server.online === false
+                ? '分析服务未连接 · 本地可浏览'
+                : '草稿 · 等待导入原文',
       chapters: source?.chapters.length ?? project.source?.chapterCount ?? 0,
       revision: project.revision,
       approvedSteps: report ? 1 : 0,
     };
-  }, [server.job, server.loading, server.online, server.project, server.report, server.source]);
+  }, [
+    server.folderMissing,
+    server.job,
+    server.loading,
+    server.needsPermission,
+    server.online,
+    server.project,
+    server.report,
+    server.source,
+  ]);
 
   const activeStep = STEPS.find((item) => item.id === step) ?? STEPS[0];
   const sourceChars =
@@ -156,18 +176,11 @@ export default function App() {
     [notifyError, server.selectProject],
   );
 
-  const newProject = useCallback(async () => {
-    if (server.online === false) {
-      notify('分析服务未连接，无法创建项目');
-      return;
-    }
-    try {
-      await server.createProject('未命名改编');
-      setImportOpen(true);
-    } catch (error) {
-      notifyError(error, '创建项目失败');
-    }
-  }, [notify, notifyError, server.createProject, server.online]);
+  const newProject = useCallback(() => {
+    // 项目在原文写入本地文件夹成功后才真正创建；新建必须使用新的空文件夹。
+    setImportMode('new');
+    setImportOpen(true);
+  }, []);
 
   const startFromPalette = useCallback(() => {
     void server
@@ -190,6 +203,7 @@ export default function App() {
 
   const openImport = useCallback(() => {
     setPaletteOpen(false);
+    setImportMode('import');
     setImportOpen(true);
   }, []);
 
@@ -211,6 +225,22 @@ export default function App() {
           onOpenImport={openImport}
           onCreateProject={() => void newProject()}
           onSelectProject={selectProject}
+          onOpenLocalFolder={() => {
+            void server
+              .openFolder()
+              .then((opened) => {
+                if (!opened) notify('所选文件夹不是 novels-drama 项目');
+                else notify(`已打开本地项目「${opened.title}」`);
+              })
+              .catch((error) => notifyError(error, '打开本地文件夹失败'));
+          }}
+          onRemoveProject={(projectId) => {
+            if (!window.confirm('从书架移除该项目？本地文件夹与所有文件会保留，可随时重新打开。')) return;
+            void server
+              .removeProject(projectId)
+              .then(() => notify('已从书架移除，文件夹内容未改动'))
+              .catch((error) => notifyError(error, '移除失败'));
+          }}
         />
 
         <StepTrack active={step} approved={projectBrief.approvedSteps} onSelect={setStep} />
@@ -300,9 +330,19 @@ export default function App() {
       {importOpen && (
         <ImportDialog
           hasSource={Boolean(server.source ?? server.project?.source)}
+          createNew={importMode === 'new'}
           maxChars={server.health?.limits.sourceMaxChars ?? 5_000_000}
-          onClose={() => setImportOpen(false)}
+          currentProjectId={server.project?.id ?? null}
+          currentFolderName={server.folderName}
+          onRequestCurrentFolder={server.ensureCurrentFolder}
           onImport={server.importSource}
+          onOpenExisting={async (handle) => {
+            const opened = await server.openFolderHandle(handle);
+            if (!opened) throw new Error('文件夹里没有 project.json');
+            setImportOpen(false);
+            notify(`已打开本地项目「${opened.title}」`);
+          }}
+          onClose={() => setImportOpen(false)}
           onNotify={notify}
         />
       )}
@@ -311,11 +351,72 @@ export default function App() {
         <CharacterDialog
           character={selectedCharacter}
           projectId={server.project?.id ?? ''}
+          folderName={server.folderName}
+          needsPermission={server.needsPermission}
+          onRequestFolder={server.ensureCurrentFolder}
           onGenerateImage={server.generateCharacterImage}
           onGenerated={() => setImageVersion((value) => value + 1)}
           onClose={() => setSelectedCharacter(null)}
           onNotify={notify}
         />
+      )}
+
+      {(server.needsPermission || server.folderMissing || server.resultPending) && (
+        <div className="fixed bottom-12 left-1/2 z-[70] flex w-[min(560px,calc(100vw-2rem))] -translate-x-1/2 items-start gap-3 rounded-[9px] border border-ember-400/30 bg-zone-deck/95 px-4 py-3 shadow-[0_24px_70px_-24px_rgba(0,0,0,.95)] backdrop-blur">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-ember-300" />
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] text-bone-100">
+              {server.resultPending
+                ? '任务结果尚未写入本地'
+                : server.folderMissing
+                  ? '本地项目文件夹已断开'
+                  : '本地文件夹需要重新授权'}
+            </div>
+            <p className="mt-1 text-[9.5px] leading-4 text-bone-500">
+              {server.resultPending
+                ? server.error ?? '结果暂存在服务器内存中，请立即重试保存。'
+                : server.folderMissing
+                  ? 'IndexedDB 中的文件夹句柄已丢失。请重新打开原文件夹，文件没有被删除。'
+                  : server.error ?? '浏览器需要你再次确认读写权限。'}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={folderBusy}
+            onClick={() => {
+              if (server.resultPending) {
+                setFolderBusy(true);
+                void server
+                  .retrySaveResult()
+                  .then(() => notify('结果已写入本地'))
+                  .catch((error) => notifyError(error, '保存失败'))
+                  .finally(() => setFolderBusy(false));
+                return;
+              }
+              setFolderBusy(true);
+              const task = server.folderMissing
+                ? server.openFolder()
+                : server.reauthorizeFolder();
+              void Promise.resolve(task)
+                .then((opened) => {
+                  if (opened === null) notify('所选文件夹不是 novels-drama 项目');
+                  else if (!server.folderMissing) notify('已重新授权本地文件夹');
+                })
+                .catch((error) => notifyError(error, '文件夹操作失败'))
+                .finally(() => setFolderBusy(false));
+            }}
+            className="wb-focus inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[6px] border border-ember-400/35 px-3 text-[10px] text-ember-200 transition-colors hover:bg-ember-400/10 disabled:opacity-50"
+          >
+            {folderBusy ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : server.resultPending ? (
+              <RotateCcw className="h-3 w-3" />
+            ) : (
+              <FolderOpen className="h-3 w-3" />
+            )}
+            {server.resultPending ? '重试保存' : server.folderMissing ? '打开文件夹' : '重新授权'}
+          </button>
+        </div>
       )}
 
       <Toast toast={toast} onClose={() => setToast(null)} />

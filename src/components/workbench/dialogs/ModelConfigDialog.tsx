@@ -12,6 +12,7 @@ import {
   Server,
   Sparkles,
   Video,
+  Workflow,
   XCircle,
 } from 'lucide-react';
 import { cx } from '@/components/ui/utils';
@@ -689,8 +690,9 @@ export function ModelConfigDialog({
                 <span>
                   <span className="block text-[10.5px] text-bone-200">关闭思考模式</span>
                   <span className="mt-0.5 block text-[9px] leading-4 text-bone-500/80">
-                    思考型模型（如 deepseek-flash）的推理会吃光输出预算、正文为空时开启；
-                    发送 thinking=disabled 参数，部分服务商不支持
+                    思考型模型的推理会吃光输出预算、正文为空时开启。后端会按模型自动选择可用的关闭方式
+                    （Qwen / llama.cpp 用 chat_template_kwargs，OpenAI 用 reasoning_effort，
+                    DeepSeek 用 thinking），被服务商忽略时自动换写法重试
                   </span>
                 </span>
               </label>
@@ -915,17 +917,35 @@ const IMAGE_CHANNEL_META: Record<
     detail: '本地工作流引擎 · 直连地址，无需密钥',
     icon: Cpu,
   },
+  workflow: {
+    label: '工作流 API',
+    en: 'WORKFLOW API',
+    detail: 'ComfyUI 控制面板 /api/workflow · 地址 + workflow_id',
+    icon: Workflow,
+  },
 };
 
-type ImageFormState = { baseUrl: string; apiKey: string; model: string };
+type ImageFormState = {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  steps: string;
+  megapixels: string;
+};
 
 type ImageProbeState = {
   models: string[];
   comfy: { comfyVersion: string; devices: ComfyDeviceInfo[]; checkpoints: string[] } | null;
+  workflows: { id: string; name: string }[];
   probedBaseUrl: string;
 };
 
-const EMPTY_IMAGE_PROBE: ImageProbeState = { models: [], comfy: null, probedBaseUrl: '' };
+const EMPTY_IMAGE_PROBE: ImageProbeState = {
+  models: [],
+  comfy: null,
+  workflows: [],
+  probedBaseUrl: '',
+};
 
 function imageInitialForm(config: ImageChannelConfig | undefined, channel: ImageChannel): ImageFormState {
   const source = config ?? {
@@ -935,8 +955,16 @@ function imageInitialForm(config: ImageChannelConfig | undefined, channel: Image
     configured: false,
     model: '',
     timeoutSec: 600,
+    steps: 20,
+    megapixels: 1,
   };
-  return { baseUrl: source.baseUrl, apiKey: '', model: source.model };
+  return {
+    baseUrl: source.baseUrl,
+    apiKey: '',
+    model: source.model,
+    steps: String(source.steps ?? 20),
+    megapixels: String(source.megapixels ?? 1),
+  };
 }
 
 function ImageConfigPanel({
@@ -956,10 +984,12 @@ function ImageConfigPanel({
   const [forms, setForms] = useState<Record<ImageChannel, ImageFormState>>(() => ({
     public: imageInitialForm(config?.channels?.public, 'public'),
     comfyui: imageInitialForm(config?.channels?.comfyui, 'comfyui'),
+    workflow: imageInitialForm(config?.channels?.workflow, 'workflow'),
   }));
   const [probes, setProbes] = useState<Record<ImageChannel, ImageProbeState>>({
     public: EMPTY_IMAGE_PROBE,
     comfyui: EMPTY_IMAGE_PROBE,
+    workflow: EMPTY_IMAGE_PROBE,
   });
   const [keyDirty, setKeyDirty] = useState(false);
   const [clearKey, setClearKey] = useState(false);
@@ -1006,6 +1036,7 @@ function ImageConfigPanel({
                     checkpoints: result.checkpoints ?? [],
                   }
                 : null,
+            workflows: target === 'workflow' ? (result.workflows ?? []) : [],
             probedBaseUrl: targetForm.baseUrl.trim(),
           },
         }));
@@ -1015,6 +1046,12 @@ function ImageConfigPanel({
             update('model', models[0]);
           }
           setMessage({ tone: 'ok', text: `拉取到 ${models.length} 个生图模型` });
+        } else if (target === 'workflow') {
+          const workflows = result.workflows ?? [];
+          if (workflows.length === 1 && targetForm.model !== workflows[0].id) {
+            update('model', workflows[0].id);
+          }
+          setMessage({ tone: 'ok', text: `拉取到 ${workflows.length} 个工作流` });
         } else {
           setMessage({
             tone: 'ok',
@@ -1050,6 +1087,10 @@ function ImageConfigPanel({
       setMessage({ tone: 'error', text: '请先拉取模型列表并选择，或手动输入模型 ID' });
       return;
     }
+    if (channel === 'workflow' && !form.model.trim()) {
+      setMessage({ tone: 'error', text: '请先拉取工作流列表并选择，或手动输入 workflow_id' });
+      return;
+    }
     setBusy('save');
     setMessage(null);
     try {
@@ -1062,11 +1103,29 @@ function ImageConfigPanel({
         if (keyDirty && form.apiKey.trim()) patch.apiKey = form.apiKey.trim();
         if (clearKey && !form.apiKey.trim()) patch.clearApiKey = true;
       }
+      if (channel === 'workflow') {
+        const steps = Number(form.steps);
+        const megapixels = Number(form.megapixels);
+        if (!Number.isFinite(steps) || steps < 1 || steps > 100) {
+          setMessage({ tone: 'error', text: '采样步数需在 1–100 之间' });
+          setBusy(null);
+          return;
+        }
+        if (!Number.isFinite(megapixels) || megapixels < 0.1 || megapixels > 16) {
+          setMessage({ tone: 'error', text: '像素量需在 0.1–16 之间' });
+          setBusy(null);
+          return;
+        }
+        patch.steps = Math.round(steps);
+        patch.megapixels = megapixels;
+      }
       await onSave(patch);
       onNotify(
         channel === 'public'
           ? `公共生图 API 已保存 · ${form.model.trim()}`
-          : 'ComfyUI 生图渠道已保存',
+          : channel === 'workflow'
+            ? `工作流 API 已保存 · ${form.model.trim()}`
+            : 'ComfyUI 生图渠道已保存',
       );
       onClose();
     } catch (error) {
@@ -1080,7 +1139,7 @@ function ImageConfigPanel({
     <div className="px-5 py-5">
       <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.07] pb-3">
         <span className="mr-1 font-mono text-[8px] tracking-[0.14em] text-bone-500">CHANNEL</span>
-        {(['public', 'comfyui'] as const).map((id) => {
+        {(['public', 'comfyui', 'workflow'] as const).map((id) => {
           const meta = IMAGE_CHANNEL_META[id];
           const Icon = meta.icon;
           const channelSaved = config?.channels?.[id];
@@ -1126,7 +1185,7 @@ function ImageConfigPanel({
           );
         })}
         <span className="ml-auto hidden text-[9px] text-bone-500 lg:block">
-          两套渠道独立保存；保存当前渠道即切换生图路由
+          三套渠道独立保存；保存当前渠道即切换生图路由
         </span>
       </div>
 
@@ -1139,14 +1198,20 @@ function ImageConfigPanel({
               onClick={() => void probeNow(channel)}
               disabled={busy !== null || !form.baseUrl.trim()}
               className="wb-focus inline-flex h-7 items-center gap-1.5 rounded-[5px] border border-jade-400/25 bg-jade-400/[0.055] px-2.5 font-mono text-[8px] tracking-[0.1em] text-jade-200 transition-colors hover:bg-jade-400/[0.1] disabled:cursor-not-allowed disabled:opacity-50"
-              title={channel === 'public' ? '拉取可用生图模型列表' : '测试 ComfyUI 连接并列出 checkpoint'}
+              title={
+                channel === 'public'
+                  ? '拉取可用生图模型列表'
+                  : channel === 'workflow'
+                    ? '连接工作流 API 并列出可用工作流'
+                    : '测试 ComfyUI 连接并列出 checkpoint'
+              }
             >
               {busy === 'probe' ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
               ) : (
                 <RefreshCw className="h-3 w-3" strokeWidth={1.5} />
               )}
-              {channel === 'public' ? '拉取模型' : '测试连接'}
+              {channel === 'public' ? '拉取模型' : channel === 'workflow' ? '拉取工作流' : '测试连接'}
             </button>
           </div>
 
@@ -1156,11 +1221,19 @@ function ImageConfigPanel({
               hint={
                 channel === 'public'
                   ? 'OpenAI 兼容生图根地址；末尾的 /v1 会自动去掉'
-                  : 'ComfyUI 根地址（通常 http://127.0.0.1:8188）'
+                  : channel === 'workflow'
+                    ? '工作流 API 根地址（自动读取 /api/workflow/list）'
+                    : 'ComfyUI 根地址（通常 http://127.0.0.1:8188）'
               }
               value={form.baseUrl}
               onChange={(value) => update('baseUrl', value)}
-              placeholder={channel === 'comfyui' ? 'http://127.0.0.1:8188' : 'https://your-image-api-host'}
+              placeholder={
+                channel === 'comfyui'
+                  ? 'http://127.0.0.1:8188'
+                  : channel === 'workflow'
+                    ? 'https://your-workflow-host:8443'
+                    : 'https://your-image-api-host'
+              }
               icon={<Server className="h-3.5 w-3.5" />}
             />
 
@@ -1229,11 +1302,61 @@ function ImageConfigPanel({
                   )}
                 </div>
               </>
-            ) : (
+            ) : channel === 'comfyui' ? (
               <div className="rounded-[6px] border border-bone-100/[0.08] bg-white/[0.015] px-3 py-2.5 text-[10px] leading-5 text-bone-500">
                 直连 ComfyUI 工作流引擎，<span className="text-bone-300">不需要 API Key</span>；
                 生图任务以工作流（workflow / prompt 队列）方式提交，具体模型在 ComfyUI 工作流内部选择。
               </div>
+            ) : (
+              <>
+                <TextField
+                  label="工作流 ID"
+                  hint="从 /api/workflow/list 拉取后选择；提交时作为 workflow_id"
+                  value={form.model}
+                  onChange={(value) => update('model', value)}
+                  placeholder="先拉取工作流，或直接输入 workflow_id"
+                />
+                {probe.workflows.length > 0 && (
+                  <select
+                    value={form.model}
+                    onChange={(event) => update('model', event.target.value)}
+                    className={cx(
+                      'wb-focus h-9 w-full rounded-[6px] border border-bone-100/12 bg-ink-950/55 px-2.5 text-[11px] outline-none transition-colors hover:border-bone-100/20 focus:border-ember-400/35',
+                      form.model ? 'text-bone-100' : 'text-bone-500',
+                    )}
+                  >
+                    <option value="">— 从 {probe.workflows.length} 个工作流中选择 —</option>
+                    {probe.workflows.map((workflow) => (
+                      <option key={workflow.id} value={workflow.id}>
+                        {workflow.name && workflow.name !== workflow.id
+                          ? `${workflow.name}（${workflow.id}）`
+                          : workflow.id}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <div className="grid grid-cols-2 gap-3">
+                  <TextField
+                    label="采样步数"
+                    hint="steps，1–100，默认 20"
+                    value={form.steps}
+                    onChange={(value) => update('steps', value)}
+                    placeholder="20"
+                  />
+                  <TextField
+                    label="像素量（百万）"
+                    hint="megapixels，0.1–16，默认 1"
+                    value={form.megapixels}
+                    onChange={(value) => update('megapixels', value)}
+                    placeholder="1"
+                  />
+                </div>
+                <div className="rounded-[6px] border border-bone-100/[0.08] bg-white/[0.015] px-3 py-2.5 text-[10px] leading-5 text-bone-500">
+                  调用控制面板的 <span className="font-mono text-bone-300">/api/workflow/generate</span> 提交工作流，
+                  轮询 <span className="font-mono text-bone-300">/api/workflow/result</span> 取图；
+                  提示词、负向词、画幅与步数会写入工作流的输入参数。
+                </div>
+              </>
             )}
           </div>
         </section>
@@ -1262,6 +1385,33 @@ function ImageConfigPanel({
                 ))}
               </div>
             )}
+          </section>
+        )}
+
+        {channel === 'workflow' && probe.workflows.length > 0 && (
+          <section className="mt-4 rounded-[7px] border border-jade-400/20 bg-jade-400/[0.03] p-3.5">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-bone-300">
+              <span className="font-mono text-[9px] tracking-[0.12em] text-jade-300">WORKFLOW API</span>
+              <span className="text-bone-500">{probe.workflows.length} 个可用工作流</span>
+            </div>
+            <div className="mt-2 flex max-h-[120px] flex-wrap gap-1 overflow-y-auto">
+              {probe.workflows.slice(0, 40).map((workflow) => (
+                <button
+                  key={workflow.id}
+                  type="button"
+                  onClick={() => update('model', workflow.id)}
+                  className={cx(
+                    'wb-focus rounded-[3px] border px-1.5 py-0.5 font-mono text-[8.5px] transition-colors',
+                    form.model === workflow.id
+                      ? 'border-ember-400/35 bg-ember-400/[0.07] text-bone-100'
+                      : 'border-bone-100/[0.08] text-bone-400 hover:border-bone-100/20',
+                  )}
+                  title={workflow.name}
+                >
+                  {workflow.id}
+                </button>
+              ))}
+            </div>
           </section>
         )}
 

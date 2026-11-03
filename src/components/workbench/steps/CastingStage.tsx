@@ -134,7 +134,7 @@ function ReportBoard({
             <span>调用 <span className="text-bone-300">{report.stats.calls}</span></span>
             <span>Tokens <span className="text-bone-300">{formatChars(report.stats.promptTokens + report.stats.completionTokens)}</span></span>
             <span>用时 <span className="text-bone-300">{formatDuration(report.stats.elapsedMs)}</span></span>
-            <span>断点复用 <span className="text-bone-300">{report.stats.cachedUnits}</span></span>
+            <span>本次缓存 <span className="text-bone-300">{report.stats.cachedUnits}</span></span>
             <span>完成 <span className="text-bone-300">{formatDateTime(report.createdAt)}</span></span>
           </div>
 

@@ -3,14 +3,17 @@ import {
   Aperture,
   ChevronDown,
   Command,
+  FolderOpen,
   PanelRightClose,
   PanelRightOpen,
   Plus,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { cx } from '@/components/ui/utils';
-import type { DramaProject, ModelConfig } from '@/services/dramaApi';
+import type { ModelConfig } from '@/services/dramaApi';
+import type { LocalProjectIndex } from '@/services/localProjectStore';
 import { formatChars } from './characterMeta';
 import type { ProjectBrief } from './pipeline';
 
@@ -26,7 +29,7 @@ const ANALYSIS_LABEL: Record<string, string> = {
 
 interface TopBarProps {
   project: ProjectBrief;
-  projects: DramaProject[];
+  projects: LocalProjectIndex[];
   activeProjectId: string | null;
   config: ModelConfig | null;
   online: boolean | null;
@@ -37,6 +40,8 @@ interface TopBarProps {
   onOpenImport: () => void;
   onCreateProject: () => void;
   onSelectProject: (projectId: string) => void;
+  onOpenLocalFolder: () => void;
+  onRemoveProject: (projectId: string) => void;
 }
 
 export function TopBar({
@@ -52,6 +57,8 @@ export function TopBar({
   onOpenImport,
   onCreateProject,
   onSelectProject,
+  onOpenLocalFolder,
+  onRemoveProject,
 }: TopBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -183,6 +190,11 @@ export function TopBar({
                             : '无原文'}
                         </span>
                         <span>·</span>
+                        <span className="truncate" title={item.folderName}>
+                          {item.folderName || '文件夹丢失'}
+                          {item.permission && item.permission !== 'granted' ? ' · 待授权' : ''}
+                        </span>
+                        <span>·</span>
                         <span
                           className={cx(
                             item.analysis?.status === 'ready' && 'text-jade-400/80',
@@ -218,6 +230,31 @@ export function TopBar({
                 className="wb-focus flex items-center justify-center gap-1.5 bg-zone-track py-2.5 font-mono text-[8px] tracking-[0.08em] text-bone-400 transition-colors hover:bg-white/[0.03] hover:text-bone-100"
               >
                 <Plus className="h-3 w-3" /> 新建项目
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-px border-t border-white/[0.07] bg-bone-100/[0.06]">
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenLocalFolder();
+                }}
+                className="wb-focus flex items-center justify-center gap-1.5 bg-zone-track py-2.5 font-mono text-[8px] tracking-[0.08em] text-bone-400 transition-colors hover:bg-white/[0.03] hover:text-bone-100"
+              >
+                <FolderOpen className="h-3 w-3" /> 打开本地文件夹
+              </button>
+              <button
+                type="button"
+                disabled={!activeProjectId}
+                onClick={() => {
+                  if (!activeProjectId) return;
+                  setMenuOpen(false);
+                  onRemoveProject(activeProjectId);
+                }}
+                title="只从书架移除索引，不删除文件夹里的任何文件"
+                className="wb-focus flex items-center justify-center gap-1.5 bg-zone-track py-2.5 font-mono text-[8px] tracking-[0.08em] text-bone-400 transition-colors hover:bg-white/[0.03] hover:text-rust-300 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Trash2 className="h-3 w-3" /> 从书架移除
               </button>
             </div>
           </div>
