@@ -1,15 +1,15 @@
 import {
   Aperture,
+  BookOpen,
   Clapperboard,
   Film,
-  Mountain,
   ScrollText,
   Users,
   Video,
   type LucideIcon,
 } from 'lucide-react';
 
-export type StepId = 'casting' | 'scenes' | 'screenplay' | 'camera' | 'videos' | 'assemble';
+export type StepId = 'setup' | 'casting' | 'screenplay' | 'camera' | 'videos' | 'assemble';
 
 export type StepStatus = 'waiting' | 'locked' | 'optional';
 
@@ -28,25 +28,25 @@ export interface StepMeta {
 
 export const STEPS: StepMeta[] = [
   {
-    id: 'casting',
+    id: 'setup',
     index: '01',
-    label: '选角',
-    en: 'CASTING',
-    agent: 'CASTING DIRECTOR',
-    title: '选角导演',
-    description: '从原文识别人物，推敲性格、身份与可直接生图的形象描述。',
-    icon: Users,
+    label: '项目设定',
+    en: 'PROJECT SETUP',
+    agent: 'PROJECT BIBLE',
+    title: '项目设定',
+    description: '导入原文，写项目整体设定与统一画风，再启动人物分析。',
+    icon: BookOpen,
     status: 'waiting',
   },
   {
-    id: 'scenes',
+    id: 'casting',
     index: '02',
-    label: '场景',
-    en: 'SCENES',
-    agent: 'SCENE DIRECTOR',
-    title: '重点场景',
-    description: '选出真正推动故事的场景，建立空间、光线与场景参考图。',
-    icon: Mountain,
+    label: '角色',
+    en: 'CHARACTERS',
+    agent: 'CHARACTER GENERATION',
+    title: '角色生成',
+    description: '从原文识别人物，推敲性格、身份与可直接生图的形象描述。',
+    icon: Users,
     status: 'locked',
   },
   {
@@ -141,20 +141,20 @@ export interface ChecklistItem {
 }
 
 export const STEP_CHECKLISTS: Record<StepId, ChecklistItem[]> = {
-  casting: [
+  setup: [
     { label: '导入原文', detail: '章节切分与字符偏移' },
-    { label: '生成人物档案', detail: '身份 / 性格 / 动机 / 关系' },
-    { label: '锁定核心形象', detail: '形象描述与生图提示词' },
-    { label: '生成参考图', detail: '身份锚点与状态变体' },
+    { label: '项目整体设定', detail: '时代 / 题材 / 基调 / 内容要求' },
+    { label: '统一画风', detail: '预设类别或自定义描述' },
+    { label: '启动人物分析', detail: '分段采证与形象定稿' },
   ],
-  scenes: [
-    { label: '确认选角', detail: '主要人物已批准' },
-    { label: '提取重点场景', detail: '戏剧功能与原文依据' },
-    { label: '编译场景提示词', detail: '空间 / 时间 / 光线 / 色调' },
-    { label: '锁定场景参考', detail: '建立镜头与时间变体' },
+  casting: [
+    { label: '查看人物档案', detail: '身份 / 性格 / 动机 / 关系' },
+    { label: '核对形象描述', detail: '英文生图提示词与锚点' },
+    { label: '生成参考图', detail: '标准人物设定图，落到本地' },
+    { label: '确认核心人物', detail: '批准后进入剧本阶段' },
   ],
   screenplay: [
-    { label: '确认场景清单', detail: '重点场景已批准' },
+    { label: '确认角色', detail: '主要人物已批准' },
     { label: '划分幕结构', detail: '默认按章节分组' },
     { label: '逐幕生成剧本', detail: '场景头 / 动作 / 对白 / 旁白' },
     { label: '批准全剧', detail: '批准后才能进入运镜' },
@@ -187,7 +187,7 @@ export interface ModelChannel {
 }
 
 export const MODEL_CHANNELS: ModelChannel[] = [
-  { id: 'text', label: '文本模型', detail: '选角 / 场景 / 编剧', configured: false },
+  { id: 'text', label: '文本模型', detail: '角色 / 编剧', configured: false },
   { id: 'image', label: '生图模型', detail: '人物 / 场景参考图', configured: false },
   { id: 'video', label: '视频模型', detail: '多参考图生成', configured: false },
 ];

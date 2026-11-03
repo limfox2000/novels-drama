@@ -77,7 +77,7 @@ export function Inspector({
       label: config?.model || '文本模型',
       detail: config?.configured
         ? `${config.activeProfile === 'private' ? '私有模型' : '公共大模型'} · ${formatNumber(config.contextWindow)} tokens · ${formatNumber(config.budget.sourceCharsPerCall)} 字/段`
-        : '选角 / 场景 / 编剧',
+        : '角色 / 编剧',
       status: online === false ? '服务离线' : config?.configured ? '已配置' : '未配置',
       ready: Boolean(config?.configured) && online !== false,
     },

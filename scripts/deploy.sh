@@ -44,7 +44,12 @@ fi
 
 echo "==> 1/6 构建"
 pnpm install --frozen-lockfile
-pnpm build
+# dist 是纯构建产物：尽量先用 shell 清空；清空失败（WorkBuddy 沙箱 safe-delete
+# 按「本轮累计删除数」拦截）也不阻塞——vite 始终 emptyOutDir=false，不依赖清空，
+# 旧哈希产物留在本地不影响部署（只上传 drama.html 引用的 drama-* 资产）。
+rm -rf dist || true
+pnpm exec tsc --noEmit
+pnpm exec vite build --emptyOutDir false
 
 echo "==> 2/6 产物校验"
 test -f dist/drama.html

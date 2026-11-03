@@ -16,11 +16,11 @@ import { useDramaServer } from '@/hooks/useDramaServer';
 import type { CastingCharacter } from '@/services/dramaApi';
 
 function readStepFromUrl(): StepId {
-  if (typeof window === 'undefined') return 'casting';
+  if (typeof window === 'undefined') return 'setup';
   const search = new URLSearchParams(window.location.search);
   const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
   const raw = search.get('step') ?? hash.get('step');
-  return STEPS.some((step) => step.id === raw) ? (raw as StepId) : 'casting';
+  return STEPS.some((step) => step.id === raw) ? (raw as StepId) : 'setup';
 }
 
 export default function App() {
@@ -32,6 +32,7 @@ export default function App() {
   const [modelOpen, setModelOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [selectedCharacter, setSelectedCharacter] = useState<CastingCharacter | null>(null);
+  const [imageVersion, setImageVersion] = useState(0);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastSeq = useRef(0);
   const toastTimer = useRef<number | undefined>(undefined);
@@ -58,7 +59,6 @@ export default function App() {
   }, []);
 
   const overlayOpen = modelOpen || importOpen || selectedCharacter !== null;
-
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (overlayOpen) return;
@@ -234,6 +234,7 @@ export default function App() {
               onOpenImport={openImport}
               onOpenModel={openModel}
               onOpenCharacter={setSelectedCharacter}
+              imageVersion={imageVersion}
             />
           </main>
 
@@ -290,6 +291,8 @@ export default function App() {
           onClose={() => setModelOpen(false)}
           onSave={server.saveModelConfig}
           onTest={server.testModelConfig}
+          onSaveImage={server.saveImageConfig}
+          onTestImage={server.testImageConfig}
           onNotify={notify}
         />
       )}
@@ -307,6 +310,9 @@ export default function App() {
       {selectedCharacter && (
         <CharacterDialog
           character={selectedCharacter}
+          projectId={server.project?.id ?? ''}
+          onGenerateImage={server.generateCharacterImage}
+          onGenerated={() => setImageVersion((value) => value + 1)}
           onClose={() => setSelectedCharacter(null)}
           onNotify={notify}
         />

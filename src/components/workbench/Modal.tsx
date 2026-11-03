@@ -58,7 +58,7 @@ export function Modal({
             </div>
             <h2 className="mt-1.5 font-display text-[20px] leading-tight text-bone-50">{title}</h2>
             {description && (
-              <p className="mt-1.5 max-w-[640px] text-[10.5px] leading-5 text-bone-500">{description}</p>
+              <p className="mt-1.5 max-w-[640px] text-[12px] leading-5.5 text-bone-400">{description}</p>
             )}
           </div>
           <button

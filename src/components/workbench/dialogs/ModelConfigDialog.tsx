@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -7,7 +7,7 @@ import {
   Image,
   KeyRound,
   Loader2,
-  PlugZap,
+  RefreshCw,
   Save,
   Server,
   Sparkles,
@@ -18,6 +18,12 @@ import { cx } from '@/components/ui/utils';
 import {
   computeBudget,
   DEFAULT_MODEL_FORM,
+  type ComfyDeviceInfo,
+  type ImageChannel,
+  type ImageChannelConfig,
+  type ImageConfig,
+  type ImageConfigPatch,
+  type ImageTestResult,
   type ModelConfig,
   type ModelConfigPatch,
   type ModelProfile,
@@ -42,14 +48,22 @@ interface FormState {
   charBudgetRatio: string;
   maxCharsPerCall: string;
   timeoutSec: string;
+  disableThinking: boolean;
 }
 
-interface Preset {
-  id: string;
-  label: string;
-  detail: string;
-  values: Partial<FormState>;
+interface ProbeState {
+  models: string[];
+  contextWindow: number | null;
+  contextSource: string | null;
+  probedBaseUrl: string;
 }
+
+const EMPTY_PROBE: ProbeState = {
+  models: [],
+  contextWindow: null,
+  contextSource: null,
+  probedBaseUrl: '',
+};
 
 const PROFILE_META: Record<
   ModelProfile,
@@ -58,70 +72,15 @@ const PROFILE_META: Record<
   public: {
     label: '公共大模型',
     en: 'PUBLIC API',
-    detail: 'DeepSeek / Grok / 其他 OpenAI 兼容服务',
+    detail: 'OpenAI 兼容服务 · 地址 + Key 拉取模型列表',
     icon: Cloud,
   },
   private: {
     label: '私有模型',
     en: 'PRIVATE MODEL',
-    detail: '本地 / 内网部署，128K 上下文起步',
+    detail: 'llama.cpp 等本地服务 · 无需密钥',
     icon: Cpu,
   },
-};
-
-const PRESETS: Record<ModelProfile, Preset[]> = {
-  public: [
-    {
-      id: 'deepseek',
-      label: 'DeepSeek',
-      detail: 'api.deepseek.com · 128K',
-      values: {
-        protocol: 'chat-completions',
-        baseUrl: 'https://api.deepseek.com',
-        model: 'deepseek-chat',
-        contextWindow: '131072',
-        maxOutputTokens: '8192',
-        safetyMarginTokens: '4096',
-        charBudgetRatio: '0.8',
-        maxCharsPerCall: '0',
-        timeoutSec: '900',
-      },
-    },
-    {
-      id: 'grok',
-      label: 'Grok',
-      detail: 'api.x.ai · 128K+',
-      values: {
-        protocol: 'chat-completions',
-        baseUrl: 'https://api.x.ai',
-        model: 'grok-4',
-        contextWindow: '131072',
-        maxOutputTokens: '8192',
-        safetyMarginTokens: '4096',
-        charBudgetRatio: '0.8',
-        maxCharsPerCall: '0',
-        timeoutSec: '900',
-      },
-    },
-  ],
-  private: [
-    {
-      id: 'qwen-128k',
-      label: 'Qwen 3.8 27B · 128K',
-      detail: '128K 上下文 / 4096 输出',
-      values: {
-        protocol: 'chat-completions',
-        baseUrl: 'http://127.0.0.1:8080',
-        model: 'Qwen3.8-27B',
-        contextWindow: '131072',
-        maxOutputTokens: '4096',
-        safetyMarginTokens: '4096',
-        charBudgetRatio: '0.8',
-        maxCharsPerCall: '0',
-        timeoutSec: '900',
-      },
-    },
-  ],
 };
 
 function initialForm(config: ModelProfileConfig | null, profile: ModelProfile): FormState {
@@ -144,6 +103,7 @@ function initialForm(config: ModelProfileConfig | null, profile: ModelProfile): 
     charBudgetRatio: String(source.charBudgetRatio),
     maxCharsPerCall: String(source.maxCharsPerCall),
     timeoutSec: String(source.timeoutSec),
+    disableThinking: Boolean(source.disableThinking),
   };
 }
 
@@ -154,7 +114,7 @@ function numeric(value: string, fallback: number): number {
 
 function formBudget(form: FormState) {
   return computeBudget({
-    contextWindow: Math.max(131072, numeric(form.contextWindow, 131072)),
+    contextWindow: Math.max(2048, numeric(form.contextWindow, 131072)),
     maxOutputTokens: Math.max(256, numeric(form.maxOutputTokens, 4096)),
     safetyMarginTokens: Math.max(0, numeric(form.safetyMarginTokens, 4096)),
     charBudgetRatio: Math.max(0.2, Math.min(1, numeric(form.charBudgetRatio, 0.8))),
@@ -179,6 +139,8 @@ export function ModelConfigDialog({
   onClose,
   onSave,
   onTest,
+  onSaveImage,
+  onTestImage,
   onNotify,
 }: {
   config: ModelConfig | null;
@@ -188,6 +150,8 @@ export function ModelConfigDialog({
   onClose: () => void;
   onSave: (patch: ModelConfigPatch) => Promise<ModelConfig>;
   onTest: (patch: ModelConfigPatch) => Promise<ModelTestResult>;
+  onSaveImage: (patch: ImageConfigPatch) => Promise<ModelConfig>;
+  onTestImage: (patch: ImageConfigPatch) => Promise<ImageTestResult>;
   onNotify: (message: string) => void;
 }) {
   const [tab, setTab] = useState<TabId>('text');
@@ -204,72 +168,127 @@ export function ModelConfigDialog({
   }));
   const [keyDirty, setKeyDirty] = useState(false);
   const [clearKey, setClearKey] = useState(false);
-  const [busy, setBusy] = useState<'save' | 'test' | null>(null);
+  const [busy, setBusy] = useState<'save' | null>(null);
   const [message, setMessage] = useState<{ tone: 'ok' | 'error' | 'info'; text: string } | null>(null);
-  const [testResult, setTestResult] = useState<ModelTestResult | null>(null);
+  const [probes, setProbes] = useState<Record<ModelProfile, ProbeState>>({
+    public: EMPTY_PROBE,
+    private: EMPTY_PROBE,
+  });
+  const [manualModel, setManualModel] = useState<Record<ModelProfile, boolean>>({
+    public: false,
+    private: false,
+  });
+  const [probing, setProbing] = useState(false);
 
   const form = forms[profile];
   const activeConfig =
     config?.profiles?.[profile] ?? (config?.activeProfile === profile ? config : null);
+  const probe = probes[profile];
   const budget = useMemo(() => formBudget(form), [form]);
   const units = estimateUnits(sourceChars, budget.sourceCharsPerCall);
-  const update = <K extends keyof FormState>(key: K, value: FormState[K]) => {
+  const updateFor = <K extends keyof FormState>(target: ModelProfile, key: K, value: FormState[K]) => {
     setForms((previous) => ({
       ...previous,
-      [profile]: { ...previous[profile], [key]: value },
+      [target]: { ...previous[target], [key]: value },
     }));
     setMessage(null);
   };
+  const update = <K extends keyof FormState>(key: K, value: FormState[K]) => updateFor(profile, key, value);
 
   const switchProfile = (next: ModelProfile) => {
     setProfile(next);
     setKeyDirty(false);
     setClearKey(false);
-    setTestResult(null);
     setMessage(null);
   };
 
-  const buildPatch = (): ModelConfigPatch => {
+  const buildPatch = (target: ModelProfile): ModelConfigPatch => {
+    const targetForm = forms[target];
     const patch: ModelConfigPatch = {
-      profile,
-      activeProfile: profile,
-      protocol: form.protocol,
-      baseUrl: form.baseUrl.trim(),
-      model: form.model.trim(),
-      contextWindow: Math.max(131072, numeric(form.contextWindow, 131072)),
-      maxOutputTokens: Math.max(256, numeric(form.maxOutputTokens, 4096)),
-      temperature: Math.max(0, Math.min(2, numeric(form.temperature, 0.4))),
-      safetyMarginTokens: Math.max(0, numeric(form.safetyMarginTokens, 4096)),
-      charBudgetRatio: Math.max(0.2, Math.min(1, numeric(form.charBudgetRatio, 0.8))),
-      maxCharsPerCall: Math.max(0, numeric(form.maxCharsPerCall, 0)),
-      timeoutSec: Math.max(30, numeric(form.timeoutSec, 900)),
+      profile: target,
+      activeProfile: target,
+      protocol: targetForm.protocol,
+      baseUrl: targetForm.baseUrl.trim(),
+      model: targetForm.model.trim(),
+      contextWindow: Math.max(2048, numeric(targetForm.contextWindow, 131072)),
+      maxOutputTokens: Math.max(256, numeric(targetForm.maxOutputTokens, 4096)),
+      temperature: Math.max(0, Math.min(2, numeric(targetForm.temperature, 0.4))),
+      safetyMarginTokens: Math.max(0, numeric(targetForm.safetyMarginTokens, 4096)),
+      charBudgetRatio: Math.max(0.2, Math.min(1, numeric(targetForm.charBudgetRatio, 0.8))),
+      maxCharsPerCall: Math.max(0, numeric(targetForm.maxCharsPerCall, 0)),
+      timeoutSec: Math.max(30, numeric(targetForm.timeoutSec, 900)),
+      disableThinking: targetForm.disableThinking,
     };
-    if (keyDirty && form.apiKey.trim()) patch.apiKey = form.apiKey.trim();
-    if (clearKey && !form.apiKey.trim()) patch.clearApiKey = true;
+    if (keyDirty && targetForm.apiKey.trim()) patch.apiKey = targetForm.apiKey.trim();
+    if (clearKey && !targetForm.apiKey.trim()) patch.clearApiKey = true;
     return patch;
   };
 
-  const handleTest = async () => {
-    setBusy('test');
+  /** 从上游地址拉取模型列表与真实上下文长度（只请求 /v1/models 与 /props，无生成费用）。 */
+  const probeModels = async (target: ModelProfile) => {
+    const targetForm = forms[target];
+    if (!targetForm.baseUrl.trim()) {
+      setMessage({ tone: 'error', text: '请先填写模型服务地址' });
+      return;
+    }
+    setProbing(true);
     setMessage(null);
-    setTestResult(null);
     try {
-      const result = await onTest(buildPatch());
-      setTestResult(result);
+      const patch: ModelConfigPatch = {
+        profile: target,
+        baseUrl: targetForm.baseUrl.trim(),
+        protocol: targetForm.protocol,
+      };
+      if (target === 'public' && keyDirty && targetForm.apiKey.trim()) {
+        patch.apiKey = targetForm.apiKey.trim();
+      }
+      const result = await onTest(patch);
       if (result.ok) {
+        const models = result.models ?? [];
+        const upstreamContext = result.contextWindow ?? null;
+        setProbes((previous) => ({
+          ...previous,
+          [target]: {
+            models,
+            contextWindow: upstreamContext,
+            contextSource: result.contextSource ?? null,
+            probedBaseUrl: targetForm.baseUrl.trim(),
+          },
+        }));
+        if (upstreamContext && upstreamContext !== numeric(targetForm.contextWindow, 0)) {
+          updateFor(target, 'contextWindow', String(upstreamContext));
+        }
+        if (models.length === 1 && targetForm.model !== models[0]) {
+          updateFor(target, 'model', models[0]);
+        }
         setMessage({
           tone: 'ok',
-          text: `连接成功 · ${result.latencyMs} ms · 发现 ${result.modelCount ?? 0} 个模型`,
+          text:
+            `拉取到 ${models.length} 个模型` +
+            (upstreamContext
+              ? ` · 上游上下文 ${new Intl.NumberFormat('zh-CN').format(upstreamContext)} tokens，已填入`
+              : ' · 上游未报告上下文长度，需手动填写'),
         });
       } else {
-        setMessage({ tone: 'error', text: result.error || '连接失败' });
+        setMessage({ tone: 'error', text: result.error || '拉取模型列表失败' });
       }
     } catch (error) {
-      setMessage({ tone: 'error', text: error instanceof Error ? error.message : '连接测试失败' });
+      setMessage({ tone: 'error', text: error instanceof Error ? error.message : '拉取模型列表失败' });
     } finally {
-      setBusy(null);
+      setProbing(false);
     }
   };
+
+  /* 打开弹窗或切换 profile 时，若已填地址则自动探测一次（800ms 防抖）。 */
+  const autoProbeTarget = profile;
+  const autoProbeBase = forms[profile].baseUrl.trim();
+  const autoProbeDone = probes[profile].probedBaseUrl === autoProbeBase && autoProbeBase !== '';
+  useEffect(() => {
+    if (autoProbeDone || !autoProbeBase) return;
+    const timer = window.setTimeout(() => void probeModels(autoProbeTarget), 800);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoProbeTarget, autoProbeBase, autoProbeDone]);
 
   const handleSave = async () => {
     if (!form.baseUrl.trim()) {
@@ -277,13 +296,13 @@ export function ModelConfigDialog({
       return;
     }
     if (!form.model.trim()) {
-      setMessage({ tone: 'error', text: '请填写模型名称' });
+      setMessage({ tone: 'error', text: '请先拉取模型列表并选择模型，或手动输入模型 ID' });
       return;
     }
     setBusy('save');
     setMessage(null);
     try {
-      const saved = await onSave(buildPatch());
+      const saved = await onSave(buildPatch(profile));
       onNotify(
         saved.configured
           ? `${PROFILE_META[profile].label}已保存并启用 · ${saved.model}`
@@ -297,34 +316,30 @@ export function ModelConfigDialog({
     }
   };
 
-  const applyPreset = (preset: Preset) => {
-    setForms((previous) => ({
-      ...previous,
-      [profile]: { ...previous[profile], ...preset.values },
-    }));
-    setKeyDirty(false);
-    setMessage({
-      tone: 'info',
-      text: `已套用「${preset.label}」参数到${PROFILE_META[profile].label}；模型 ID 以连接测试返回结果为准。`,
-    });
-  };
-
   return (
     <Modal
       kicker="MODEL ROUTING · TEXT"
       title="模型配置"
-      description="公共大模型与私有模型分别保存、随时切换；前端读到的密钥永远是打码值。分析长文时按当前模型的上下文预算自动切段，最低按 128K 规划。"
+      description="公共大模型与私有模型分别保存、随时切换；密钥只存服务端，前端读到的永远是打码值。模型与上下文长度均从上游地址实时拉取。"
       onClose={onClose}
       width="max-w-[920px]"
       footer={
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex min-w-0 flex-1 items-center gap-2 text-[10px] leading-4 text-bone-500">
-            <KeyRound className="h-3 w-3 shrink-0" strokeWidth={1.5} />
-            <span className="truncate">
-              {activeConfig?.keySet
-                ? `${activeConfig.apiKey} 已保存在服务端；输入新值可替换。`
-                : '密钥可选；本地 llama.cpp 通常无需密钥。'}
-            </span>
+            {tab === 'text' ? (
+              <>
+                <KeyRound className="h-3 w-3 shrink-0" strokeWidth={1.5} />
+                <span className="truncate">
+                  {profile === 'private'
+                    ? '私有模型（llama.cpp 等）不需要 API Key。'
+                    : activeConfig?.keySet
+                      ? `${activeConfig.apiKey} 已保存在服务端；输入新值可替换。`
+                      : '填写服务地址与 API Key 后，即可拉取模型列表并选择。'}
+                </span>
+              </>
+            ) : (
+              <span className="truncate">生图渠道用于人物参考图生成；配置只保存在服务端，密钥不回传。</span>
+            )}
           </div>
           <button
             type="button"
@@ -333,22 +348,24 @@ export function ModelConfigDialog({
           >
             取消
           </button>
-          <button
-            type="button"
-            onClick={() => void handleSave()}
-            disabled={busy !== null}
-            className="wb-focus inline-flex h-9 items-center gap-2 rounded-[7px] bg-ember-400 px-4 text-[11px] font-medium text-ink-950 transition-colors hover:bg-ember-300 disabled:cursor-not-allowed disabled:opacity-55"
-          >
-            {busy === 'save' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-            保存配置
-          </button>
+          {tab === 'text' && (
+            <button
+              type="button"
+              onClick={() => void handleSave()}
+              disabled={busy !== null}
+              className="wb-focus inline-flex h-9 items-center gap-2 rounded-[7px] bg-ember-400 px-4 text-[11px] font-medium text-ink-950 transition-colors hover:bg-ember-300 disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              {busy === 'save' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              保存配置
+            </button>
+          )}
         </div>
       }
     >
       <div className="flex items-center gap-1 border-b border-white/[0.07] px-5 pt-3">
         {(
           [
-            { id: 'text', label: '文本模型', detail: '选角 / 场景 / 编剧', icon: Cpu },
+            { id: 'text', label: '文本模型', detail: '角色 / 场景 / 编剧', icon: Cpu },
             { id: 'image', label: '生图模型', detail: '参考图', icon: Image },
             { id: 'video', label: '视频模型', detail: '视频 Take', icon: Video },
           ] as const
@@ -371,7 +388,7 @@ export function ModelConfigDialog({
                 {item.detail}
               </span>
               {active && <span className="absolute inset-x-2 bottom-0 h-px bg-ember-400/80" />}
-              {item.id !== 'text' && (
+              {item.id === 'video' && (
                 <span className="rounded border border-bone-100/10 px-1 font-mono text-[7px] text-bone-500">
                   未接入
                 </span>
@@ -445,41 +462,52 @@ export function ModelConfigDialog({
         </div>
       )}
 
-      {tab !== 'text' ? (
+      {tab === 'image' && (
+        <ImageConfigPanel
+          config={config?.image ?? null}
+          onSave={onSaveImage}
+          onTest={onTestImage}
+          onNotify={onNotify}
+          onClose={onClose}
+        />
+      )}
+
+      {tab === 'video' && (
         <div className="px-5 py-16">
           <div className="mx-auto max-w-[420px] text-center">
             <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-dashed border-bone-100/15 text-bone-500">
-              {tab === 'image' ? <Image className="h-5 w-5" /> : <Video className="h-5 w-5" />}
+              <Video className="h-5 w-5" />
             </span>
             <div className="mt-4 font-mono text-[8.5px] tracking-[0.2em] text-bone-500">NOT WIRED YET</div>
-            <h3 className="mt-2 font-display text-[18px] text-bone-100">
-              {tab === 'image' ? '生图通道尚未接入' : '视频通道尚未接入'}
-            </h3>
+            <h3 className="mt-2 font-display text-[18px] text-bone-100">视频通道尚未接入</h3>
             <p className="mt-2 text-[10.5px] leading-5 text-bone-500">
-              当前版本只接通文本模型与原文分析。{tab === 'image' ? '人物参考图' : '视频 Take'}会在后续步骤接入；
+              当前版本只接通文本模型与生图配置。视频 Take 会在后续步骤接入；
               这里不会展示伪造的配置或任务状态。
             </p>
           </div>
         </div>
-      ) : (
+      )}
+
+      {tab === 'text' && (
         <div className="grid gap-0 lg:grid-cols-[minmax(0,1fr)_300px]">
           <div className="border-b border-white/[0.06] px-5 py-5 lg:border-b-0 lg:border-r">
             <section>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <HudLabel>ENDPOINT</HudLabel>
-                <div className="flex flex-wrap gap-1.5">
-                  {PRESETS[profile].map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => applyPreset(preset)}
-                      className="wb-focus rounded-[4px] border border-bone-100/10 px-2 py-1 font-mono text-[7.5px] tracking-[0.08em] text-bone-400 transition-colors hover:border-ember-400/30 hover:text-ember-300"
-                      title={preset.detail}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => void probeModels(profile)}
+                  disabled={probing || busy !== null || !form.baseUrl.trim()}
+                  className="wb-focus inline-flex h-7 items-center gap-1.5 rounded-[5px] border border-jade-400/25 bg-jade-400/[0.055] px-2.5 font-mono text-[8px] tracking-[0.1em] text-jade-200 transition-colors hover:bg-jade-400/[0.1] disabled:cursor-not-allowed disabled:opacity-50"
+                  title="从服务地址拉取可用模型列表与上下文长度"
+                >
+                  {probing ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3 w-3" strokeWidth={1.5} />
+                  )}
+                  拉取模型
+                </button>
               </div>
 
               <div className="mt-3 space-y-3.5">
@@ -488,17 +516,64 @@ export function ModelConfigDialog({
                   hint="OpenAI 兼容根地址；末尾的 /v1 会自动去掉"
                   value={form.baseUrl}
                   onChange={(value) => update('baseUrl', value)}
-                  placeholder="http://127.0.0.1:8080"
+                  placeholder={
+                    profile === 'private' ? 'http://127.0.0.1:8080' : 'https://your-openai-compatible-host'
+                  }
                   icon={<Server className="h-3.5 w-3.5" />}
                 />
                 <div className="grid gap-3.5 sm:grid-cols-[minmax(0,1fr)_180px]">
-                  <TextField
-                    label="模型名称"
-                    hint="必须与上游 /v1/models 返回的 id 一致"
-                    value={form.model}
-                    onChange={(value) => update('model', value)}
-                    placeholder="Qwen3.8-27B"
-                  />
+                  <div>
+                    <span className="flex items-center justify-between font-mono text-[8px] tracking-[0.14em] text-bone-500">
+                      <span>模型</span>
+                      {probe.models.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setManualModel((previous) => ({
+                              ...previous,
+                              [profile]: !previous[profile],
+                            }))
+                          }
+                          className="wb-focus font-mono text-[7.5px] tracking-[0.08em] text-bone-500 transition-colors hover:text-ember-300"
+                        >
+                          {manualModel[profile] ? '← 返回列表选择' : '手动输入 ID'}
+                        </button>
+                      )}
+                    </span>
+                    {probe.models.length > 0 && !manualModel[profile] ? (
+                      <select
+                        value={form.model}
+                        onChange={(event) => update('model', event.target.value)}
+                        className={cx(
+                          'wb-focus mt-1.5 h-9 w-full rounded-[6px] border border-bone-100/12 bg-ink-950/55 px-2.5 text-[11px] outline-none transition-colors hover:border-bone-100/20 focus:border-ember-400/35',
+                          form.model ? 'text-bone-100' : 'text-bone-500',
+                        )}
+                      >
+                        <option value="">— 从 {probe.models.length} 个模型中选择 —</option>
+                        {probe.models.map((model) => (
+                          <option key={model} value={model}>
+                            {model}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        value={form.model}
+                        onChange={(event) => update('model', event.target.value)}
+                        placeholder="先拉取模型，或直接输入模型 ID"
+                        spellCheck={false}
+                        autoComplete="off"
+                        className="wb-focus mt-1.5 h-9 w-full rounded-[6px] border border-bone-100/12 bg-ink-950/55 px-2.5 text-[11px] text-bone-100 outline-none transition-colors placeholder:text-bone-500/50 hover:border-bone-100/20 focus:border-ember-400/35"
+                      />
+                    )}
+                    <span className="mt-1 block font-mono text-[7.5px] leading-3.5 text-bone-500/80">
+                      {probe.contextWindow
+                        ? `上游上下文 ${new Intl.NumberFormat('zh-CN').format(probe.contextWindow)} tokens${
+                            probe.contextSource === 'props' ? ' · llama.cpp /props' : ''
+                          }`
+                        : '拉取后从列表选择；上下文长度会自动读取'}
+                    </span>
+                  </div>
                   <label className="block">
                     <span className="flex items-center justify-between font-mono text-[8px] tracking-[0.14em] text-bone-500">
                       <span>接口协议</span>
@@ -511,47 +586,57 @@ export function ModelConfigDialog({
                       <option value="chat-completions">Chat Completions</option>
                       <option value="responses">Responses API</option>
                     </select>
+                    <span className="mt-1 block font-mono text-[7.5px] leading-3.5 text-bone-500/80">
+                      部分中转的模型只支持其中一种；报 protocol_not_supported 时切换
+                    </span>
                   </label>
                 </div>
 
-                <div>
-                  <TextField
-                    label="API Key"
-                    hint={
-                      activeConfig?.keySet && !clearKey
-                        ? `已保存：${activeConfig.apiKey} · 留空表示不修改`
-                        : '仅保存在服务端 config/model-config.json（chmod 600）'
-                    }
-                    value={form.apiKey}
-                    onChange={(value) => {
-                      update('apiKey', value);
-                      setKeyDirty(true);
-                      if (value) setClearKey(false);
-                    }}
-                    placeholder={activeConfig?.keySet ? '••••••••（已保存，输入新值替换）' : '可留空'}
-                    type="password"
-                    icon={<KeyRound className="h-3.5 w-3.5" />}
-                  />
-                  {activeConfig?.keySet && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setClearKey((value) => !value);
-                        setForms((previous) => ({
-                          ...previous,
-                          [profile]: { ...previous[profile], apiKey: '' },
-                        }));
-                        setKeyDirty(false);
+                {profile === 'public' ? (
+                  <div>
+                    <TextField
+                      label="API Key"
+                      hint={
+                        activeConfig?.keySet && !clearKey
+                          ? `已保存：${activeConfig.apiKey} · 留空表示不修改`
+                          : '仅保存在服务端 config/model-config.json（chmod 600）'
+                      }
+                      value={form.apiKey}
+                      onChange={(value) => {
+                        update('apiKey', value);
+                        setKeyDirty(true);
+                        if (value) setClearKey(false);
                       }}
-                      className={cx(
-                        'mt-1.5 font-mono text-[8px] tracking-[0.08em] transition-colors',
-                        clearKey ? 'text-rust-300' : 'text-bone-500 hover:text-rust-300',
-                      )}
-                    >
-                      {clearKey ? '保存后将清除已存密钥（点此撤销）' : '清除已保存的密钥'}
-                    </button>
-                  )}
-                </div>
+                      placeholder={activeConfig?.keySet ? '••••••••（已保存，输入新值替换）' : '服务端要求鉴权时填写'}
+                      type="password"
+                      icon={<KeyRound className="h-3.5 w-3.5" />}
+                    />
+                    {activeConfig?.keySet && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClearKey((value) => !value);
+                          setForms((previous) => ({
+                            ...previous,
+                            [profile]: { ...previous[profile], apiKey: '' },
+                          }));
+                          setKeyDirty(false);
+                        }}
+                        className={cx(
+                          'mt-1.5 font-mono text-[8px] tracking-[0.08em] transition-colors',
+                          clearKey ? 'text-rust-300' : 'text-bone-500 hover:text-rust-300',
+                        )}
+                      >
+                        {clearKey ? '保存后将清除已存密钥（点此撤销）' : '清除已保存的密钥'}
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-[6px] border border-bone-100/[0.08] bg-white/[0.015] px-3 py-2.5 text-[9.5px] leading-4 text-bone-500">
+                    私有模型直连 llama.cpp 等本地推理服务，<span className="text-bone-300">不需要 API Key</span>
+                    ；拉取模型列表与调用分析都只依赖服务地址。
+                  </div>
+                )}
               </div>
             </section>
 
@@ -565,7 +650,7 @@ export function ModelConfigDialog({
               <div className="mt-3 grid grid-cols-2 gap-3">
                 <NumberField
                   label="上下文窗口"
-                  hint="tokens · ≥131072"
+                  hint="tokens · 拉取后自动填入"
                   value={form.contextWindow}
                   onChange={(value) => update('contextWindow', value)}
                 />
@@ -594,48 +679,25 @@ export function ModelConfigDialog({
                   </div>
                 </div>
               </div>
+              <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-[6px] border border-bone-100/[0.08] bg-white/[0.015] px-3 py-2.5 transition-colors hover:border-bone-100/20">
+                <input
+                  type="checkbox"
+                  checked={form.disableThinking}
+                  onChange={(event) => update('disableThinking', event.target.checked)}
+                  className="wb-focus mt-0.5 h-3.5 w-3.5 shrink-0 accent-ember-400"
+                />
+                <span>
+                  <span className="block text-[10.5px] text-bone-200">关闭思考模式</span>
+                  <span className="mt-0.5 block text-[9px] leading-4 text-bone-500/80">
+                    思考型模型（如 deepseek-flash）的推理会吃光输出预算、正文为空时开启；
+                    发送 thinking=disabled 参数，部分服务商不支持
+                  </span>
+                </span>
+              </label>
               <p className="mt-2.5 text-[9px] leading-4 text-bone-500/80">
-                本项目只按 128K 及以上上下文规划；低于 131072 的值会在保存时提升到 131072。
-                私有模型（如 Qwen 3.8 27B）也按这一下限处理。
+                拉取模型时会读取上游真实上下文长度（llama.cpp 走 /props，其余服务读取模型元数据）并自动填入；
+                上游未报告时可手动填写。低于 128K 也能保存，切段预算会按实际值收紧并给出警告。
               </p>
-            </section>
-
-            <section className="mt-5 flex flex-wrap items-center gap-2.5 border-t border-white/[0.06] pt-4">
-              <button
-                type="button"
-                onClick={() => void handleTest()}
-                disabled={busy !== null}
-                className="wb-focus inline-flex h-8 items-center gap-2 rounded-[6px] border border-jade-400/25 bg-jade-400/[0.055] px-3 text-[10.5px] text-jade-200 transition-colors hover:bg-jade-400/[0.1] disabled:opacity-50"
-              >
-                {busy === 'test' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
-                测试连接
-              </button>
-              <span className="text-[9px] leading-4 text-bone-500">
-                只请求 /v1/models，不产生生成调用。
-              </span>
-              {testResult?.ok && (testResult.models?.length ?? 0) > 0 && (
-                <div className="flex w-full flex-wrap items-center gap-1.5 pt-1">
-                  <span className="font-mono text-[7.5px] tracking-[0.12em] text-bone-500">选择模型</span>
-                  {testResult.models!.slice(0, 12).map((model) => (
-                    <button
-                      key={model}
-                      type="button"
-                      onClick={() => {
-                        update('model', model);
-                        setMessage({ tone: 'info', text: `已填入模型 ${model}` });
-                      }}
-                      className={cx(
-                        'wb-focus rounded-[4px] border px-1.5 py-0.5 font-mono text-[8px] transition-colors',
-                        model === form.model
-                          ? 'border-ember-400/40 bg-ember-400/[0.08] text-ember-300'
-                          : 'border-bone-100/10 text-bone-400 hover:border-bone-100/25 hover:text-bone-200',
-                      )}
-                    >
-                      {model}
-                    </button>
-                  ))}
-                </div>
-              )}
             </section>
 
             {message && (
@@ -831,6 +893,413 @@ function MiniStep({ index, label }: { index: string; label: string }) {
     <div>
       <div className="font-mono text-[7px] tracking-[0.1em] text-ember-400/70">{index}</div>
       <div className="mt-1 text-[9px] text-bone-400">{label}</div>
+    </div>
+  );
+}
+
+/* ───────────────────────── 生图配置面板 ───────────────────────── */
+
+const IMAGE_CHANNEL_META: Record<
+  ImageChannel,
+  { label: string; en: string; detail: string; icon: typeof Cloud }
+> = {
+  public: {
+    label: '公共生图 API',
+    en: 'PUBLIC IMAGE API',
+    detail: 'OpenAI 兼容生图服务 · 地址 + Key 拉取模型',
+    icon: Cloud,
+  },
+  comfyui: {
+    label: 'ComfyUI',
+    en: 'COMFYUI WORKFLOW',
+    detail: '本地工作流引擎 · 直连地址，无需密钥',
+    icon: Cpu,
+  },
+};
+
+type ImageFormState = { baseUrl: string; apiKey: string; model: string };
+
+type ImageProbeState = {
+  models: string[];
+  comfy: { comfyVersion: string; devices: ComfyDeviceInfo[]; checkpoints: string[] } | null;
+  probedBaseUrl: string;
+};
+
+const EMPTY_IMAGE_PROBE: ImageProbeState = { models: [], comfy: null, probedBaseUrl: '' };
+
+function imageInitialForm(config: ImageChannelConfig | undefined, channel: ImageChannel): ImageFormState {
+  const source = config ?? {
+    baseUrl: channel === 'comfyui' ? 'http://127.0.0.1:8188' : '',
+    apiKey: '',
+    keySet: false,
+    configured: false,
+    model: '',
+    timeoutSec: 600,
+  };
+  return { baseUrl: source.baseUrl, apiKey: '', model: source.model };
+}
+
+function ImageConfigPanel({
+  config,
+  onSave,
+  onTest,
+  onNotify,
+  onClose,
+}: {
+  config: ImageConfig | null;
+  onSave: (patch: ImageConfigPatch) => Promise<ModelConfig>;
+  onTest: (patch: ImageConfigPatch) => Promise<ImageTestResult>;
+  onNotify: (message: string) => void;
+  onClose: () => void;
+}) {
+  const [channel, setChannel] = useState<ImageChannel>(config?.activeChannel ?? 'public');
+  const [forms, setForms] = useState<Record<ImageChannel, ImageFormState>>(() => ({
+    public: imageInitialForm(config?.channels?.public, 'public'),
+    comfyui: imageInitialForm(config?.channels?.comfyui, 'comfyui'),
+  }));
+  const [probes, setProbes] = useState<Record<ImageChannel, ImageProbeState>>({
+    public: EMPTY_IMAGE_PROBE,
+    comfyui: EMPTY_IMAGE_PROBE,
+  });
+  const [keyDirty, setKeyDirty] = useState(false);
+  const [clearKey, setClearKey] = useState(false);
+  const [busy, setBusy] = useState<'save' | 'probe' | null>(null);
+  const [message, setMessage] = useState<{ tone: 'ok' | 'error' | 'info'; text: string } | null>(null);
+
+  const form = forms[channel];
+  const saved = config?.channels?.[channel];
+  const probe = probes[channel];
+  const probeInfo = channel === 'comfyui' ? probe.comfy : null;
+
+  const update = (key: keyof ImageFormState, value: string) => {
+    setForms((previous) => ({
+      ...previous,
+      [channel]: { ...previous[channel], [key]: value },
+    }));
+    setMessage(null);
+  };
+
+  const probeNow = async (target: ImageChannel) => {
+    const targetForm = forms[target];
+    if (!targetForm.baseUrl.trim()) {
+      setMessage({ tone: 'error', text: '请先填写服务地址' });
+      return;
+    }
+    setBusy('probe');
+    setMessage(null);
+    try {
+      const patch: ImageConfigPatch = { channel: target, baseUrl: targetForm.baseUrl.trim() };
+      if (target === 'public' && keyDirty && targetForm.apiKey.trim()) {
+        patch.apiKey = targetForm.apiKey.trim();
+      }
+      const result = await onTest(patch);
+      if (result.ok) {
+        setProbes((previous) => ({
+          ...previous,
+          [target]: {
+            models: result.models ?? [],
+            comfy:
+              target === 'comfyui'
+                ? {
+                    comfyVersion: result.comfyVersion ?? '',
+                    devices: result.devices ?? [],
+                    checkpoints: result.checkpoints ?? [],
+                  }
+                : null,
+            probedBaseUrl: targetForm.baseUrl.trim(),
+          },
+        }));
+        if (target === 'public') {
+          const models = result.models ?? [];
+          if (models.length === 1 && targetForm.model !== models[0]) {
+            update('model', models[0]);
+          }
+          setMessage({ tone: 'ok', text: `拉取到 ${models.length} 个生图模型` });
+        } else {
+          setMessage({
+            tone: 'ok',
+            text: `已连接 ComfyUI${result.comfyVersion ? ` ${result.comfyVersion}` : ''} · ${result.checkpointCount ?? 0} 个 checkpoint`,
+          });
+        }
+      } else {
+        setMessage({ tone: 'error', text: result.error || '探测失败' });
+      }
+    } catch (error) {
+      setMessage({ tone: 'error', text: error instanceof Error ? error.message : '探测失败' });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const probeTarget = channel;
+  const probeBase = forms[channel].baseUrl.trim();
+  const probeDone = probes[channel].probedBaseUrl === probeBase && probeBase !== '';
+  useEffect(() => {
+    if (probeDone || !probeBase) return;
+    const timer = window.setTimeout(() => void probeNow(probeTarget), 800);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [probeTarget, probeBase, probeDone]);
+
+  const save = async () => {
+    if (!form.baseUrl.trim()) {
+      setMessage({ tone: 'error', text: '请填写服务地址' });
+      return;
+    }
+    if (channel === 'public' && !form.model.trim()) {
+      setMessage({ tone: 'error', text: '请先拉取模型列表并选择，或手动输入模型 ID' });
+      return;
+    }
+    setBusy('save');
+    setMessage(null);
+    try {
+      const patch: ImageConfigPatch = {
+        channel,
+        baseUrl: form.baseUrl.trim(),
+        model: form.model.trim(),
+      };
+      if (channel === 'public') {
+        if (keyDirty && form.apiKey.trim()) patch.apiKey = form.apiKey.trim();
+        if (clearKey && !form.apiKey.trim()) patch.clearApiKey = true;
+      }
+      await onSave(patch);
+      onNotify(
+        channel === 'public'
+          ? `公共生图 API 已保存 · ${form.model.trim()}`
+          : 'ComfyUI 生图渠道已保存',
+      );
+      onClose();
+    } catch (error) {
+      setMessage({ tone: 'error', text: error instanceof Error ? error.message : '保存失败' });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="px-5 py-5">
+      <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.07] pb-3">
+        <span className="mr-1 font-mono text-[8px] tracking-[0.14em] text-bone-500">CHANNEL</span>
+        {(['public', 'comfyui'] as const).map((id) => {
+          const meta = IMAGE_CHANNEL_META[id];
+          const Icon = meta.icon;
+          const channelSaved = config?.channels?.[id];
+          const selected = channel === id;
+          const live = config?.activeChannel === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setChannel(id);
+                setKeyDirty(false);
+                setClearKey(false);
+                setMessage(null);
+              }}
+              title={meta.detail}
+              className={cx(
+                'wb-focus flex items-center gap-2 rounded-[6px] border px-2.5 py-1.5 text-left transition-colors',
+                selected
+                  ? 'border-ember-400/35 bg-ember-400/[0.07]'
+                  : 'border-bone-100/10 hover:border-bone-100/20',
+              )}
+            >
+              <Icon
+                className={cx('h-3.5 w-3.5', selected ? 'text-ember-300' : 'text-bone-500')}
+                strokeWidth={1.5}
+              />
+              <span className={cx('text-[10.5px]', selected ? 'text-bone-100' : 'text-bone-400')}>
+                {meta.label}
+              </span>
+              <span
+                className={cx(
+                  'h-1 w-1 rounded-full',
+                  channelSaved?.configured ? 'bg-jade-400' : 'bg-bone-500/50',
+                )}
+              />
+              {live && (
+                <span className="rounded border border-jade-400/25 px-1 font-mono text-[6.5px] tracking-[0.08em] text-jade-300">
+                  LIVE
+                </span>
+              )}
+            </button>
+          );
+        })}
+        <span className="ml-auto hidden text-[9px] text-bone-500 lg:block">
+          两套渠道独立保存；保存当前渠道即切换生图路由
+        </span>
+      </div>
+
+      <div className="mt-4 max-w-[720px]">
+        <section>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <HudLabel>ENDPOINT</HudLabel>
+            <button
+              type="button"
+              onClick={() => void probeNow(channel)}
+              disabled={busy !== null || !form.baseUrl.trim()}
+              className="wb-focus inline-flex h-7 items-center gap-1.5 rounded-[5px] border border-jade-400/25 bg-jade-400/[0.055] px-2.5 font-mono text-[8px] tracking-[0.1em] text-jade-200 transition-colors hover:bg-jade-400/[0.1] disabled:cursor-not-allowed disabled:opacity-50"
+              title={channel === 'public' ? '拉取可用生图模型列表' : '测试 ComfyUI 连接并列出 checkpoint'}
+            >
+              {busy === 'probe' ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3 w-3" strokeWidth={1.5} />
+              )}
+              {channel === 'public' ? '拉取模型' : '测试连接'}
+            </button>
+          </div>
+
+          <div className="mt-3 space-y-3.5">
+            <TextField
+              label="服务地址"
+              hint={
+                channel === 'public'
+                  ? 'OpenAI 兼容生图根地址；末尾的 /v1 会自动去掉'
+                  : 'ComfyUI 根地址（通常 http://127.0.0.1:8188）'
+              }
+              value={form.baseUrl}
+              onChange={(value) => update('baseUrl', value)}
+              placeholder={channel === 'comfyui' ? 'http://127.0.0.1:8188' : 'https://your-image-api-host'}
+              icon={<Server className="h-3.5 w-3.5" />}
+            />
+
+            {channel === 'public' ? (
+              <>
+                <TextField
+                  label="生图模型"
+                  hint="从上游 /v1/models 拉取后选择；生图调用使用该模型"
+                  value={form.model}
+                  onChange={(value) => update('model', value)}
+                  placeholder="先拉取模型，或直接输入模型 ID"
+                />
+                {probe.models.length > 0 && (
+                  <select
+                    value={form.model}
+                    onChange={(event) => update('model', event.target.value)}
+                    className={cx(
+                      'wb-focus h-9 w-full rounded-[6px] border border-bone-100/12 bg-ink-950/55 px-2.5 text-[11px] outline-none transition-colors hover:border-bone-100/20 focus:border-ember-400/35',
+                      form.model ? 'text-bone-100' : 'text-bone-500',
+                    )}
+                  >
+                    <option value="">— 从 {probe.models.length} 个模型中选择 —</option>
+                    {probe.models.map((model) => (
+                      <option key={model} value={model}>
+                        {model}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <div>
+                  <TextField
+                    label="API Key"
+                    hint={
+                      saved?.keySet && !clearKey
+                        ? `已保存：${saved.apiKey} · 留空表示不修改`
+                        : '仅保存在服务端 config/model-config.json（chmod 600）'
+                    }
+                    value={form.apiKey}
+                    onChange={(value) => {
+                      update('apiKey', value);
+                      setKeyDirty(true);
+                      if (value) setClearKey(false);
+                    }}
+                    placeholder={saved?.keySet ? '••••••••（已保存，输入新值替换）' : '服务端要求鉴权时填写'}
+                    type="password"
+                    icon={<KeyRound className="h-3.5 w-3.5" />}
+                  />
+                  {saved?.keySet && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearKey((value) => !value);
+                        setForms((previous) => ({
+                          ...previous,
+                          [channel]: { ...previous[channel], apiKey: '' },
+                        }));
+                        setKeyDirty(false);
+                      }}
+                      className={cx(
+                        'mt-1.5 font-mono text-[8px] tracking-[0.08em] transition-colors',
+                        clearKey ? 'text-rust-300' : 'text-bone-500 hover:text-rust-300',
+                      )}
+                    >
+                      {clearKey ? '保存后将清除已存密钥（点此撤销）' : '清除已保存的密钥'}
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="rounded-[6px] border border-bone-100/[0.08] bg-white/[0.015] px-3 py-2.5 text-[10px] leading-5 text-bone-500">
+                直连 ComfyUI 工作流引擎，<span className="text-bone-300">不需要 API Key</span>；
+                生图任务以工作流（workflow / prompt 队列）方式提交，具体模型在 ComfyUI 工作流内部选择。
+              </div>
+            )}
+          </div>
+        </section>
+
+        {channel === 'comfyui' && probeInfo && (
+          <section className="mt-4 rounded-[7px] border border-jade-400/20 bg-jade-400/[0.03] p-3.5">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-bone-300">
+              <span className="font-mono text-[9px] tracking-[0.12em] text-jade-300">COMFYUI {probeInfo.comfyVersion || '—'}</span>
+              {probeInfo.devices.map((device, index) => (
+                <span key={`${device.name}-${index}`}>
+                  {device.name || device.type}
+                  {device.vramTotal ? ` · ${(device.vramTotal / 1024 ** 3).toFixed(1)} GB` : ''}
+                </span>
+              ))}
+              <span className="text-bone-500">{probeInfo.checkpoints.length} 个 checkpoint</span>
+            </div>
+            {probeInfo.checkpoints.length > 0 && (
+              <div className="mt-2 flex max-h-[96px] flex-wrap gap-1 overflow-y-auto">
+                {probeInfo.checkpoints.slice(0, 40).map((name) => (
+                  <span
+                    key={name}
+                    className="rounded-[3px] border border-bone-100/[0.08] px-1.5 py-0.5 font-mono text-[8.5px] text-bone-400"
+                  >
+                    {name}
+                  </span>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {message && (
+          <div
+            className={cx(
+              'mt-3 flex items-start gap-2 rounded-[6px] border px-3 py-2 text-[10.5px] leading-4',
+              message.tone === 'ok' && 'border-jade-400/20 bg-jade-400/[0.045] text-jade-200',
+              message.tone === 'error' && 'border-rust-400/25 bg-rust-400/[0.05] text-rust-300',
+              message.tone === 'info' && 'border-bone-100/10 bg-white/[0.02] text-bone-400',
+            )}
+          >
+            {message.tone === 'ok' ? (
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            ) : message.tone === 'error' ? (
+              <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            )}
+            <span className="min-w-0 break-words">{message.text}</span>
+          </div>
+        )}
+
+        <section className="mt-4 flex flex-wrap items-center gap-2.5 border-t border-white/[0.06] pt-4">
+          <button
+            type="button"
+            onClick={() => void save()}
+            disabled={busy !== null}
+            className="wb-focus inline-flex h-9 items-center gap-2 rounded-[7px] bg-ember-400 px-4 text-[11px] font-medium text-ink-950 transition-colors hover:bg-ember-300 disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {busy === 'save' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+            保存生图配置
+          </button>
+          <span className="text-[9px] leading-4 text-bone-500">
+            保存当前渠道即切换生图路由；生图调用由后续「人物参考图」步骤使用。
+          </span>
+        </section>
+      </div>
     </div>
   );
 }

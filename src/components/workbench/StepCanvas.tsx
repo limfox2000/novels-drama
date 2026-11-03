@@ -2,8 +2,8 @@ import { ChevronRight, Lock } from 'lucide-react';
 import type { CastingCharacter } from '@/services/dramaApi';
 import type { DramaServer } from '@/hooks/useDramaServer';
 import type { StepId } from './pipeline';
+import { SetupStage } from './steps/SetupStage';
 import { CastingStage } from './steps/CastingStage';
-import { ScenesStage } from './steps/ScenesStage';
 import { ScreenplayStage } from './steps/ScreenplayStage';
 import { CameraStage } from './steps/CameraStage';
 import { VideosStage } from './steps/VideosStage';
@@ -11,8 +11,8 @@ import { AssembleStage } from './steps/AssembleStage';
 import { STEP_MAP } from './pipeline';
 
 const DEPENDENCY: Partial<Record<StepId, { label: string; step: StepId }>> = {
-  scenes: { label: '选角', step: 'casting' },
-  screenplay: { label: '重点场景', step: 'scenes' },
+  casting: { label: '项目设定', step: 'setup' },
+  screenplay: { label: '角色', step: 'casting' },
   camera: { label: '逐幕剧本', step: 'screenplay' },
   videos: { label: '镜头表', step: 'camera' },
   assemble: { label: '已选视频 Take', step: 'videos' },
@@ -26,6 +26,7 @@ export function StepCanvas({
   onOpenImport,
   onOpenModel,
   onOpenCharacter,
+  imageVersion,
 }: {
   step: StepId;
   server: DramaServer;
@@ -34,9 +35,11 @@ export function StepCanvas({
   onOpenImport: () => void;
   onOpenModel: () => void;
   onOpenCharacter: (character: CastingCharacter) => void;
+  imageVersion: number;
 }) {
   const dependency = DEPENDENCY[step];
-  const dependencyReady = step === 'scenes' && Boolean(server.report);
+  const dependencyReady =
+    (step === 'casting' || step === 'screenplay') && Boolean(server.report);
   const showDependency = dependency && !dependencyReady;
 
   return (
@@ -62,18 +65,18 @@ export function StepCanvas({
           </div>
         )}
 
-        {!showDependency && step !== 'casting' && (
+        {!showDependency && step !== 'setup' && step !== 'casting' && (
           <div className="mb-5 flex flex-wrap items-center gap-2.5 rounded-[6px] border border-bone-100/[0.09] bg-white/[0.02] px-3 py-2">
             <span className="h-1 w-1 rounded-full bg-bone-500" />
             <span className="font-mono text-[7.5px] tracking-[0.18em] text-bone-500">NOT WIRED YET</span>
             <span className="text-[10px] text-bone-500">
-              「{STEP_MAP[step].label}」阶段尚未接入；当前只开放选角与原文分析。
+              「{STEP_MAP[step].label}」阶段尚未接入；当前只开放项目设定与角色生成。
             </span>
           </div>
         )}
 
-        {step === 'casting' && (
-          <CastingStage
+        {step === 'setup' && (
+          <SetupStage
             project={server.project}
             source={server.source}
             job={server.job}
@@ -86,13 +89,39 @@ export function StepCanvas({
             onOpenModel={onOpenModel}
             onStartAnalysis={server.startAnalysis}
             onCancelAnalysis={server.cancelAnalysis}
-            onOpenCharacter={onOpenCharacter}
             onReconnect={server.refresh}
             onNotify={onNotify}
+            onSaveStyle={server.saveProjectSettings}
+            onSaveSettings={server.saveProjectSettings}
           />
         )}
-        {step === 'scenes' && <ScenesStage onNotify={onNotify} />}
-        {step === 'screenplay' && <ScreenplayStage onNotify={onNotify} />}
+        {step === 'casting' && (
+          <CastingStage
+            projectId={server.project?.id}
+            imageVersion={imageVersion}
+            report={server.report}
+            onGoSetup={() => onSelect('setup')}
+            onOpenCharacter={onOpenCharacter}
+          />
+        )}
+        {step === 'screenplay' && (
+          <ScreenplayStage
+            report={server.report}
+            screenplay={server.screenplay}
+            screenplayJob={server.screenplayJob}
+            config={server.config}
+            online={server.online}
+            busy={server.busy}
+            onGoSetup={() => onSelect('setup')}
+            onGoCasting={() => onSelect('casting')}
+            onNotify={onNotify}
+            onStart={server.startScreenplay}
+            onCancel={server.cancelScreenplay}
+            onApproveScene={server.approveScreenplayScene}
+            onApproveAll={server.approveScreenplayAll}
+            onRegenerateScene={server.regenerateScreenplayScene}
+          />
+        )}
         {step === 'camera' && <CameraStage onNotify={onNotify} />}
         {step === 'videos' && <VideosStage onNotify={onNotify} />}
         {step === 'assemble' && <AssembleStage onNotify={onNotify} />}

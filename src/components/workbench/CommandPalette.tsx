@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Aperture,
+  BookOpen,
   Command,
   CornerDownLeft,
   Film,
@@ -34,8 +35,8 @@ interface CommandItem {
 }
 
 const STEP_ICONS: Record<StepId, LucideIcon> = {
+  setup: BookOpen,
   casting: Users,
-  scenes: Mountain,
   screenplay: ScrollText,
   camera: Aperture,
   videos: Video,

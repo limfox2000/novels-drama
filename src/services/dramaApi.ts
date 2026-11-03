@@ -81,12 +81,15 @@ export interface ModelProfileConfig {
   charBudgetRatio: number;
   maxCharsPerCall: number;
   timeoutSec: number;
+  /** 显式关闭思考型模型的推理（thinking.type=disabled / reasoning_effort=none）。 */
+  disableThinking: boolean;
 }
 
 export interface ModelConfig extends ModelProfileConfig {
   activeProfile: ModelProfile;
   profiles: Record<ModelProfile, ModelProfileConfig>;
   budget: ModelBudget;
+  image?: ImageConfig;
 }
 
 export interface ModelConfigPatch {
@@ -104,6 +107,7 @@ export interface ModelConfigPatch {
   charBudgetRatio?: number;
   maxCharsPerCall?: number;
   timeoutSec?: number;
+  disableThinking?: boolean;
 }
 
 export interface ModelTestResult {
@@ -112,6 +116,10 @@ export interface ModelTestResult {
   latencyMs: number;
   models?: string[];
   modelCount?: number;
+  /** 上游报告的上下文长度（tokens）；0 或缺省表示上游未提供。 */
+  contextWindow?: number | null;
+  /** 上下文来源：props = llama.cpp /props；model-meta = 模型元数据；none = 未提供。 */
+  contextSource?: 'props' | 'model-meta' | 'none';
   error?: string;
 }
 
@@ -126,6 +134,7 @@ export const DEFAULT_MODEL_FORM: Omit<ModelProfileConfig, 'apiKey' | 'keySet' | 
   charBudgetRatio: 0.8,
   maxCharsPerCall: 0,
   timeoutSec: 900,
+  disableThinking: false,
 };
 
 /** 与服务端一致的预算计算，用于表单实时预览。 */
@@ -142,7 +151,7 @@ export function computeBudget(input: {
   const sourceCharsPerCall = Math.max(400, callCharBudget - 2000);
   const warnings: string[] = [];
   if (input.contextWindow < 131072) {
-    warnings.push('本项目只按 128K 及以上上下文规划；低于 131072 的设置会在保存时提升到 131072。');
+    warnings.push('上下文窗口低于 128K；请确认这是上游服务真实支持的长度，分析切段预算会按实际值收紧。');
   }
   if (input.contextWindow - input.maxOutputTokens - input.safetyMarginTokens < 2048) {
     warnings.push('上下文窗口减去输出预算与安全余量后过小，模型可能无法容纳提示词。');
@@ -154,6 +163,70 @@ export function computeBudget(input: {
     warnings.push('单次原文预算不足 800 字，建议增大上下文窗口或减小输出预算。');
   }
   return { promptTokenBudget, rawCharBudget, callCharBudget, sourceCharsPerCall, charBudgetRatio: input.charBudgetRatio, warnings };
+}
+
+/* ───────────────────────── 生图配置 ───────────────────────── */
+
+export type ImageChannel = 'public' | 'comfyui';
+
+export interface ImageChannelConfig {
+  baseUrl: string;
+  /** 打码值，仅用于展示服务端已有密钥。 */
+  apiKey: string;
+  keySet: boolean;
+  configured: boolean;
+  model: string;
+  timeoutSec: number;
+}
+
+export interface ImageConfig {
+  activeChannel: ImageChannel;
+  channels: Record<ImageChannel, ImageChannelConfig>;
+}
+
+export interface ImageConfigPatch {
+  channel?: ImageChannel;
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  model?: string;
+  timeoutSec?: number;
+}
+
+export interface ComfyDeviceInfo {
+  name: string;
+  type: string;
+  vramTotal: number;
+}
+
+export interface ImageTestResult {
+  ok: boolean;
+  channel: ImageChannel;
+  latencyMs: number;
+  models?: string[];
+  modelCount?: number;
+  comfyVersion?: string;
+  devices?: ComfyDeviceInfo[];
+  checkpoints?: string[];
+  checkpointCount?: number;
+  error?: string;
+}
+
+export interface GeneratedCharacterImage {
+  blob: Blob;
+  characterId: string;
+  channel: string;
+  model: string;
+  size: string;
+  latencyMs: number;
+  createdAt: number;
+}
+
+export interface CharacterImageRequest {
+  prompt?: string;
+  negativePrompt?: string;
+  channel?: ImageChannel;
+  size?: string;
 }
 
 /* ───────────────────────── 项目 / 原文 ───────────────────────── */
@@ -191,6 +264,10 @@ export interface SourceMeta {
 export interface DramaProject {
   id: string;
   title: string;
+  /** 项目统一画风（英文生图描述，空 = 默认 2D 动画插画）。 */
+  imageStyle?: string;
+  /** 项目整体设定：角色形象定稿与剧本编写的倾向性要求。 */
+  overallSetting?: string;
   createdAt: number;
   updatedAt: number;
   revision: number;
@@ -232,6 +309,8 @@ export interface JobUnit {
   chapterIndex: number;
   chapterTitle: string;
   part: number;
+  /** 全书阶段编号（1..4） */
+  stageIndex?: number;
   start?: number;
   end?: number;
   chars: number;
@@ -312,6 +391,15 @@ export interface CharacterRelation {
   evidence?: string;
 }
 
+export interface CharacterStage {
+  /** 阶段编号（1..N，全书按章节均衡分为 4 个阶段） */
+  stage: number;
+  /** 阶段主题（≤16 字） */
+  title: string;
+  /** 该阶段的身份处境、外形状态与心境 */
+  state: string;
+}
+
 export interface CastingCharacter {
   id: string;
   name: string;
@@ -325,6 +413,8 @@ export interface CastingCharacter {
   arc: string;
   speechStyle: string;
   relations: CharacterRelation[];
+  /** 主要人物在各全书阶段的演变；配角为空数组或缺省 */
+  stages?: CharacterStage[];
   visual: VisualProfile | null;
   quotes: string[];
   evidence: string[];
@@ -388,6 +478,124 @@ export interface Health {
   };
 }
 
+/* ───────────────────────── 剧本（场 / 幕） ───────────────────────── */
+
+export interface ScreenplayDialogueLine {
+  character: string;
+  parenthetical?: string;
+  line: string;
+}
+
+/** 幕 = 拍摄单元；一场之内有多幕。 */
+export interface ScreenplayAct {
+  id: string;
+  index: number;
+  heading: string;
+  beat?: string;
+  characters: string[];
+  action: string[];
+  narration: string[];
+  dialogue: ScreenplayDialogueLine[];
+  sourceQuote?: string;
+}
+
+export interface ScreenplayScene {
+  id: string;
+  index: number;
+  title: string;
+  /** 场景头：地点 · 日/夜 · 内/外 */
+  slug: string;
+  location: string;
+  timeOfDay: string;
+  interior: boolean;
+  characters: string[];
+  synopsis: string;
+  sourceChapters: number[];
+  sourceStart: number;
+  sourceEnd: number;
+  charCount: number;
+  status: 'draft' | 'approved';
+  approvedAt: number | null;
+  acts: ScreenplayAct[];
+  error: string | null;
+}
+
+export interface ScreenplayData {
+  version: string;
+  projectId: string;
+  sourceHash: string;
+  createdAt: number;
+  updatedAt: number;
+  model: {
+    profile: string;
+    baseUrl: string;
+    model: string;
+    protocol: string;
+  };
+  stats: {
+    scenes: number;
+    acts: number;
+    scenesFailed: number;
+    approvedScenes: number;
+    calls: number;
+    promptTokens: number;
+    completionTokens: number;
+    elapsedMs: number;
+    overallSetting: boolean;
+  };
+  scenes: ScreenplayScene[];
+  warnings: string[];
+}
+
+export interface ScreenplayPlanUnit {
+  id: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  part: number;
+  chars: number;
+  preview: string;
+  status: UnitStatus;
+  error?: string | null;
+}
+
+export interface ScreenplayPlanScene {
+  id: string;
+  index: number;
+  title: string;
+  slug: string;
+  characters: string[];
+  chars: number;
+  status: UnitStatus;
+  error?: string | null;
+}
+
+export interface ScreenplayJob extends Omit<DramaJob, 'kind' | 'plan' | 'counts'> {
+  kind: 'screenplay';
+  plan: {
+    planning: ScreenplayPlanUnit[];
+    scenes: ScreenplayPlanScene[];
+    budget: ModelBudget;
+    estimatedCalls: number;
+    onlyScene?: string;
+  };
+  counts: {
+    planTotal: number;
+    planDone: number;
+    sceneTotal: number;
+    sceneDone: number;
+    scenesFailed: number;
+  };
+}
+
+export type ScreenplayRunStatus =
+  | 'none'
+  | 'running'
+  | 'ready'
+  | 'ready-with-errors'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted';
+
 /* ───────────────────────── API ───────────────────────── */
 
 export const dramaApi = {
@@ -404,6 +612,69 @@ export const dramaApi = {
       { method: 'POST', body: JSON.stringify(patch) },
       25_000,
     ),
+  saveImageConfig: (patch: ImageConfigPatch) =>
+    request<ModelConfig>(
+      '/api/drama/image-config',
+      { method: 'POST', body: JSON.stringify(patch) },
+      30_000,
+    ),
+  testImageConfig: (patch: ImageConfigPatch) =>
+    request<ImageTestResult>(
+      '/api/drama/image-config/test',
+      { method: 'POST', body: JSON.stringify(patch) },
+      60_000,
+    ),
+  /** 生图纯中转：返回 PNG 字节（元数据在 X-Image-* 响应头），服务器不落盘。 */
+  generateCharacterImage: async (
+    projectId: string,
+    characterId: string,
+    body: CharacterImageRequest = {},
+    timeoutMs = 600_000,
+  ): Promise<GeneratedCharacterImage> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(
+        `${DRAMA_API_BASE}/api/drama/projects/${encodeURIComponent(projectId)}/characters/${encodeURIComponent(characterId)}/image`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        },
+      );
+      if (!response.ok) {
+        let detail = `${response.status} ${response.statusText}`;
+        try {
+          const payload = (await response.json()) as { error?: string };
+          if (payload?.error) detail = payload.error;
+        } catch {
+          /* 非 JSON 错误体 */
+        }
+        throw new Error(detail);
+      }
+      const blob = await response.blob();
+      return {
+        blob,
+        characterId,
+        channel: response.headers.get('X-Image-Channel') ?? '',
+        model: response.headers.get('X-Image-Model') ?? '',
+        size: response.headers.get('X-Image-Size') ?? '',
+        latencyMs: Number(response.headers.get('X-Image-Latency-Ms') ?? 0),
+        createdAt: Number(response.headers.get('X-Image-Created-At') ?? Date.now()),
+      };
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        throw new Error(`生图请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
+      }
+      if (error instanceof TypeError) {
+        throw new Error('无法连接分析服务，请检查后端是否已启动');
+      }
+      throw error;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
   listProjects: () => request<DramaProject[]>('/api/drama/projects'),
   createProject: (title: string) =>
     request<DramaProject>('/api/drama/projects', {
@@ -411,6 +682,12 @@ export const dramaApi = {
       body: JSON.stringify({ title }),
     }),
   getProject: (id: string) => request<DramaProject>(`/api/drama/projects/${encodeURIComponent(id)}`),
+  updateProjectSettings: (id: string, patch: { imageStyle?: string; overallSetting?: string }) =>
+    request<DramaProject>(
+      `/api/drama/projects/${encodeURIComponent(id)}/settings`,
+      { method: 'POST', body: JSON.stringify(patch) },
+      15_000,
+    ),
   importSource: (id: string, payload: { title: string; text: string }) =>
     request<ImportResponse>(
       `/api/drama/projects/${encodeURIComponent(id)}/import`,
@@ -431,4 +708,37 @@ export const dramaApi = {
     request<DramaJob>(`/api/drama/projects/${encodeURIComponent(projectId)}/analysis/latest`, {}, 10_000),
   getReport: (projectId: string) =>
     request<CastingReport>(`/api/drama/projects/${encodeURIComponent(projectId)}/analysis`),
+  /* ── 剧本 ── */
+  runScreenplay: (projectId: string) =>
+    request<ScreenplayJob>(
+      `/api/drama/projects/${encodeURIComponent(projectId)}/screenplay/run`,
+      { method: 'POST', body: JSON.stringify({}) },
+      30_000,
+    ),
+  getScreenplay: (projectId: string) =>
+    request<ScreenplayData>(`/api/drama/projects/${encodeURIComponent(projectId)}/screenplay`),
+  getScreenplayLatest: (projectId: string) =>
+    request<ScreenplayJob>(
+      `/api/drama/projects/${encodeURIComponent(projectId)}/screenplay/latest`,
+      {},
+      10_000,
+    ),
+  approveScreenplayScene: (projectId: string, sceneId: string, approved: boolean) =>
+    request<ScreenplayData>(
+      `/api/drama/projects/${encodeURIComponent(projectId)}/screenplay/scenes/${encodeURIComponent(sceneId)}/approve`,
+      { method: 'POST', body: JSON.stringify({ approved }) },
+      15_000,
+    ),
+  approveScreenplayAll: (projectId: string, approved: boolean) =>
+    request<ScreenplayData>(
+      `/api/drama/projects/${encodeURIComponent(projectId)}/screenplay/approve-all`,
+      { method: 'POST', body: JSON.stringify({ approved }) },
+      15_000,
+    ),
+  regenerateScreenplayScene: (projectId: string, sceneId: string) =>
+    request<ScreenplayJob>(
+      `/api/drama/projects/${encodeURIComponent(projectId)}/screenplay/scenes/${encodeURIComponent(sceneId)}/regenerate`,
+      { method: 'POST', body: JSON.stringify({}) },
+      30_000,
+    ),
 };

@@ -3,13 +3,23 @@ import {
   AlertTriangle,
   CheckCircle2,
   FileText,
+  FolderOpen,
   Loader2,
   ScrollText,
   Upload,
   UploadCloud,
+  X,
 } from 'lucide-react';
 import { cx } from '@/components/ui/utils';
 import type { ImportResponse } from '@/services/dramaApi';
+import {
+  bindProjectDir,
+  fsSupported,
+  PROJECT_FOLDER_LAYOUT,
+  pickProjectDir,
+  saveFileToDir,
+  type ProjectDirHandle,
+} from '@/services/localImageStore';
 import { Modal } from '../Modal';
 import { HudLabel, Tag } from '../ui';
 
@@ -88,6 +98,7 @@ export function ImportDialog({
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [replaceAcknowledged, setReplaceAcknowledged] = useState(!hasSource);
+  const [localDir, setLocalDir] = useState<ProjectDirHandle | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const chars = useMemo(() => countChars(text), [text]);
@@ -127,6 +138,34 @@ export function ImportDialog({
     if (file) void loadFile(file);
   };
 
+  const pickFolder = async () => {
+    try {
+      const handle = await pickProjectDir();
+      setLocalDir(handle);
+    } catch {
+      /* 用户取消选择，不视为错误 */
+    }
+  };
+
+  /** 导入成功后，把项目绑定到所选文件夹并立即落盘基础文件。 */
+  const persistToLocalFolder = async (result: ImportResponse) => {
+    if (!localDir) return;
+    const projectId = result.project.id;
+    await bindProjectDir(projectId, localDir);
+    try {
+      await saveFileToDir(localDir, PROJECT_FOLDER_LAYOUT.meta(), JSON.stringify(result.project));
+      await saveFileToDir(localDir, PROJECT_FOLDER_LAYOUT.source(), text);
+      await saveFileToDir(
+        localDir,
+        PROJECT_FOLDER_LAYOUT.chapters(),
+        JSON.stringify(result.chapters ?? []),
+      );
+      onNotify(`已绑定本地文件夹「${localDir.name}」，报告与参考图会自动保存到这里`);
+    } catch {
+      onNotify(`文件夹「${localDir.name}」写入失败，可稍后在生成时重新授权`);
+    }
+  };
+
   const submit = async () => {
     if (!text.trim()) {
       setError('请先选择文件或粘贴正文');
@@ -144,6 +183,7 @@ export function ImportDialog({
     setError(null);
     try {
       const result = await onImport(title, text);
+      await persistToLocalFolder(result);
       onNotify(
         `原文已导入 · ${result.chapters.length} 章 · ${formatNumber(result.source.charCount)} 字`,
       );
@@ -231,6 +271,44 @@ export function ImportDialog({
               className="wb-focus mt-1.5 h-9 w-full rounded-[6px] border border-bone-100/12 bg-ink-950/55 px-2.5 text-[11px] text-bone-100 outline-none transition-colors placeholder:text-bone-500/50 hover:border-bone-100/20 focus:border-ember-400/35"
             />
           </label>
+
+          {fsSupported() && (
+            <div className="mt-3">
+              <span className="font-mono text-[8px] tracking-[0.14em] text-bone-500">
+                本地保存文件夹（可选，推荐）
+              </span>
+              {localDir ? (
+                <div className="mt-1.5 flex items-center gap-2 rounded-[6px] border border-jade-400/25 bg-jade-400/[0.04] px-3 py-2">
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-jade-300" />
+                  <span className="min-w-0 flex-1 truncate text-[10.5px] text-bone-200">
+                    {localDir.name}
+                    <span className="ml-2 text-[9px] text-bone-500">报告与参考图将自动保存到这里</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLocalDir(null)}
+                    title="取消绑定"
+                    className="wb-focus shrink-0 rounded-[4px] p-1 text-bone-500 transition-colors hover:text-bone-200"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ) : (
+                <div className="mt-1.5 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void pickFolder()}
+                    className="wb-focus inline-flex h-8 items-center gap-2 rounded-[6px] border border-bone-100/12 px-3 text-[10.5px] text-bone-300 transition-colors hover:border-ember-400/35 hover:text-ember-200"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" /> 选择本地文件夹
+                  </button>
+                  <span className="min-w-0 text-[9px] leading-4 text-bone-500/80">
+                    选一次即可：之后分析报告、人物参考图自动落盘此文件夹，不经服务器存储
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
 
           {mode === 'file' ? (
             <div
