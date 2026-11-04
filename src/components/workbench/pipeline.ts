@@ -1,5 +1,5 @@
 import {
-  Aperture,
+  PanelsTopLeft,
   BookOpen,
   Clapperboard,
   Film,
@@ -9,7 +9,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 
-export type StepId = 'setup' | 'casting' | 'screenplay' | 'camera' | 'videos' | 'assemble';
+export type StepId = 'setup' | 'casting' | 'screenplay' | 'storyboard' | 'shoot' | 'assemble';
 
 export type StepStatus = 'waiting' | 'locked' | 'optional';
 
@@ -61,25 +61,25 @@ export const STEPS: StepMeta[] = [
     status: 'locked',
   },
   {
-    id: 'camera',
+    id: 'storyboard',
     index: '04',
-    label: '运镜',
-    en: 'CAMERA',
-    agent: 'CINEMATOGRAPHER',
-    title: '运镜提示词',
-    description: '把每一场拆成镜头，确定景别、机位、运动与参考图槽位。',
-    icon: Aperture,
+    label: '分镜',
+    en: 'STORYBOARD',
+    agent: 'STORYBOARD ARTIST',
+    title: '分镜设计',
+    description: '把每一幕拆成 ≤15 秒的分镜，为 MiniMax H3 写出可执行的视频提示词。',
+    icon: PanelsTopLeft,
     status: 'locked',
   },
   {
-    id: 'videos',
+    id: 'shoot',
     index: '05',
-    label: '视频',
-    en: 'VIDEO',
-    agent: 'GENERATION',
-    title: '视频生成',
-    description: '用人物与场景参考图，加上运镜提示词，生成可选的视频 Take。',
-    icon: Video,
+    label: '拍摄',
+    en: 'SHOOTING',
+    agent: 'CINEMATOGRAPHER',
+    title: '逐镜拍摄',
+    description: '按场次逐镜拍摄：分镜提示词 + 关键帧参考帧，可单条点击，也可整场批量。',
+    icon: Clapperboard,
     status: 'locked',
   },
   {
@@ -157,19 +157,19 @@ export const STEP_CHECKLISTS: Record<StepId, ChecklistItem[]> = {
     { label: '确认角色', detail: '主要人物已批准' },
     { label: '划分幕结构', detail: '默认按章节分组' },
     { label: '逐幕生成剧本', detail: '场景头 / 动作 / 对白 / 旁白' },
-    { label: '批准全剧', detail: '批准后才能进入运镜' },
+    { label: '批准全剧', detail: '批准后才能进入分镜' },
   ],
-  camera: [
+  storyboard: [
     { label: '确认剧本', detail: '逐幕剧本已批准' },
-    { label: '拆分镜头单元', detail: '景别 / 机位 / 运动 / 时长' },
-    { label: '生成运镜提示词', detail: '参考图槽位与连续性' },
-    { label: '校验连续性', detail: '轴线 / 屏幕方向 / 服装' },
+    { label: '按幕拆分镜', detail: '每镜 4–15 秒（H3 限制）' },
+    { label: '生成 H3 提示词', detail: '运镜 / 主体 / 动作 / 光线' },
+    { label: '校验覆盖率', detail: '每幕至少一镜，顺序不变' },
   ],
-  videos: [
-    { label: '锁定镜头表', detail: '镜头与参考图已就绪' },
-    { label: '配置视频模型', detail: '当前未连接生成通道' },
-    { label: '生成视频 Take', detail: '多参考图 + 运镜提示词' },
-    { label: '人工选中', detail: '质检通过后进入合成' },
+  shoot: [
+    { label: '分镜表就绪', detail: '每镜有时长与提示词' },
+    { label: '关键帧参考帧', detail: '起幅 / 中段 / 落幅' },
+    { label: '逐镜拍摄', detail: '单条点击或整场批量' },
+    { label: '契约待定', detail: '视频请求格式未定，先装配' },
   ],
   assemble: [
     { label: '已选视频 Take', detail: '至少一个镜头有选中结果' },

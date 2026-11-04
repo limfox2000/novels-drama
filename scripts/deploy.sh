@@ -73,6 +73,9 @@ REMOTE_GROUP="$("${SSH[@]}" 'id -gn')"
 "${SSH[@]}" "rm -rf '$API_DATA_DIR/projects' '$API_DATA_DIR/jobs' '$API_DATA_DIR/tmp' && \
   install -d -m 700 '$API_DATA_DIR/tmp'"
 "${SCP[@]}" drama_api.py "$TARGET:$API_APP_DIR/drama_api.py"
+# 技能正文就是分镜/生图的系统提示词，属于后端的一部分：整目录替换，避免陈旧技能残留。
+"${SSH[@]}" "rm -rf '$API_APP_DIR/skills'"
+"${SCP[@]}" -r skills "$TARGET:$API_APP_DIR/"
 # 已移除访问口令；清理旧版本留下的 api.env（其中曾保存口令）
 "${SSH[@]}" "rm -f '$API_APP_DIR/api.env'"
 

@@ -12,6 +12,7 @@ import {
   idbPutValue,
   pickProjectDir,
   PROJECT_FOLDER_LAYOUT,
+  readFileFromDir,
   readJsonFromDir,
   readTextFromDir,
   removeEntryFromDir,
@@ -22,10 +23,15 @@ import {
 import type {
   CastingReport,
   DramaProject,
+  KeyframeRole,
   ScreenplayData,
   ScreenplayRunStatus,
+  ShootData,
   SourceMeta,
+  StoryboardData,
+  StoryboardShot,
 } from '@/services/dramaApi';
+import { KEYFRAME_ROLES } from '@/services/dramaApi';
 
 export type LocalStoreErrorCode =
   | 'unsupported'
@@ -354,9 +360,119 @@ export async function readLocalScreenplay(projectId: string): Promise<Screenplay
   return readJsonFromDir<ScreenplayData>(handle, PROJECT_FOLDER_LAYOUT.screenplay());
 }
 
+export async function saveLocalStoryboard(projectId: string, storyboard: StoryboardData): Promise<void> {
+  const handle = await requireHandle(projectId);
+  await saveFileToDir(handle, PROJECT_FOLDER_LAYOUT.storyboard(), JSON.stringify(storyboard));
+}
+
+/** 读取已生成的分镜，用于逐场续跑时跳过与合并。 */
+export async function readLocalStoryboard(projectId: string): Promise<StoryboardData | null> {
+  const handle = await requireHandle(projectId);
+  const data = await readJsonFromDir<StoryboardData>(handle, PROJECT_FOLDER_LAYOUT.storyboard());
+  return data ? normalizeStoryboardShots(data) : null;
+}
+
+/**
+ * 老分镜（storyboard-v1 之前）没有关键帧计划：按「一帧」补上。
+ * 直接当三帧要求，会逼用户为每条老镜头补两张用不上的图。
+ */
+function normalizeStoryboardShots(data: StoryboardData): StoryboardData {
+  let changed = false;
+  const shots: StoryboardShot[] = (data.shots ?? []).map((shot) => {
+    if (shot.keyframeRoles?.length) return shot;
+    changed = true;
+    return {
+      ...shot,
+      keyframeCount: 1,
+      keyframeRoles: ['first'] as KeyframeRole[],
+      keyframeReason: shot.keyframeReason || '旧分镜没有关键帧计划，按一帧处理',
+    };
+  });
+  return changed ? { ...data, shots } : data;
+}
+
 export async function saveLocalCharacterImage(projectId: string, characterId: string, blob: Blob): Promise<void> {
   const handle = await requireHandle(projectId);
   await saveFileToDir(handle, PROJECT_FOLDER_LAYOUT.characterImage(characterId), blob);
+}
+
+export async function saveLocalSceneImage(projectId: string, sceneId: string, blob: Blob): Promise<void> {
+  const handle = await requireHandle(projectId);
+  await saveFileToDir(handle, PROJECT_FOLDER_LAYOUT.sceneImage(sceneId), blob);
+}
+
+/** 读人物设定图；没有返回 null（关键帧拿它当人物参考）。 */
+export async function readLocalCharacterImage(
+  projectId: string,
+  characterId: string,
+): Promise<Blob | null> {
+  const handle = await requireHandle(projectId);
+  return readFileFromDir(handle, PROJECT_FOLDER_LAYOUT.characterImage(characterId));
+}
+
+/** 读场景空镜；没有返回 null（关键帧拿它定屋子、材质和光）。 */
+export async function readLocalSceneImage(projectId: string, sceneId: string): Promise<Blob | null> {
+  const handle = await requireHandle(projectId);
+  return readFileFromDir(handle, PROJECT_FOLDER_LAYOUT.sceneImage(sceneId));
+}
+
+/** 只判断人物设定图在不在（不读几百 KB 的图）：关键帧要不要放行全看这个。 */
+export async function localCharacterImageExists(
+  projectId: string,
+  characterId: string,
+): Promise<boolean> {
+  const handle = await getLocalProjectHandle(projectId);
+  if (!handle || !(await ensureDirPermission(handle))) return false;
+  return fileExistsInDir(handle, PROJECT_FOLDER_LAYOUT.characterImage(characterId));
+}
+
+/** 只判断场景空镜在不在。 */
+export async function localSceneImageExists(projectId: string, sceneId: string): Promise<boolean> {
+  const handle = await getLocalProjectHandle(projectId);
+  if (!handle || !(await ensureDirPermission(handle))) return false;
+  return fileExistsInDir(handle, PROJECT_FOLDER_LAYOUT.sceneImage(sceneId));
+}
+
+/** 关键帧：一镜的每一帧分别落盘，重跑单帧不会动到其他帧。 */
+export async function saveLocalKeyframe(
+  projectId: string,
+  shotId: string,
+  role: string,
+  blob: Blob,
+): Promise<void> {
+  const handle = await requireHandle(projectId);
+  await saveFileToDir(handle, PROJECT_FOLDER_LAYOUT.keyframe(shotId, role), blob);
+}
+
+/** 读某一帧关键帧；没有就返回 null（供装配视频任务时取参考帧）。 */
+export async function readLocalKeyframe(
+  projectId: string,
+  shotId: string,
+  role: string,
+): Promise<Blob | null> {
+  const handle = await requireHandle(projectId);
+  return readFileFromDir(handle, PROJECT_FOLDER_LAYOUT.keyframe(shotId, role));
+}
+
+export async function saveLocalShoot(projectId: string, shoot: ShootData): Promise<void> {
+  const handle = await requireHandle(projectId);
+  await saveFileToDir(handle, PROJECT_FOLDER_LAYOUT.shoot(), JSON.stringify(shoot));
+}
+
+/** 读取逐镜拍摄记录；没有时返回 null（首次进入拍摄阶段）。 */
+export async function readLocalShoot(projectId: string): Promise<ShootData | null> {
+  const handle = await requireHandle(projectId);
+  return readJsonFromDir<ShootData>(handle, PROJECT_FOLDER_LAYOUT.shoot());
+}
+
+/** 本地已有的关键帧角色清单：只判存在，不读内容，用于界面显示「哪几帧已生成」。 */
+export async function listLocalKeyframeRoles(projectId: string, shotId: string): Promise<string[]> {
+  const handle = await requireHandle(projectId);
+  const roles: string[] = [];
+  for (const role of KEYFRAME_ROLES) {
+    if (await fileExistsInDir(handle, PROJECT_FOLDER_LAYOUT.keyframe(shotId, role))) roles.push(role);
+  }
+  return roles;
 }
 
 /** 替换原文前清除旧派生产物（报告、剧本、人物图片）。 */
@@ -364,6 +480,9 @@ export async function clearLocalDerived(projectId: string): Promise<void> {
   const handle = await requireHandle(projectId);
   await removeEntryFromDir(handle, PROJECT_FOLDER_LAYOUT.analysisDir());
   await removeEntryFromDir(handle, PROJECT_FOLDER_LAYOUT.screenplayDir());
+  // 分镜、关键帧与拍摄记录都从剧本派生：换原文后旧产物必须一起清掉。
+  await removeEntryFromDir(handle, PROJECT_FOLDER_LAYOUT.storyboardDir());
+  await removeEntryFromDir(handle, PROJECT_FOLDER_LAYOUT.shootDir());
   await removeEntryFromDir(handle, PROJECT_FOLDER_LAYOUT.imagesDir());
   await markIndexFlags(projectId, { hasReport: false, hasScreenplay: false });
 }

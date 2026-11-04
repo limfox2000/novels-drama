@@ -38,7 +38,7 @@ CONFIG_PATH = CONFIG_DIR / "model-config.json"
 BIND = os.environ.get("DRAMA_API_BIND", "127.0.0.1")
 PORT = int(os.environ.get("DRAMA_API_PORT", "8770"))
 
-API_VERSION = "1.0.0"
+API_VERSION = "1.6.0"
 # 任务结果只保存在内存：完成 2 小时后或终态任务超过 10 个时自动清理。
 JOB_RESULT_TTL_MS = 2 * 60 * 60 * 1000
 MAX_TERMINAL_JOBS = 10
@@ -63,6 +63,13 @@ STAGE_COUNT = 4
 #              私有生图统一走工作流 API；原直连 ComfyUI（/prompt+/history+/view）通道已移除。
 IMAGE_PROFILE_IDS = ("public", "workflow")
 
+# 图像操作分两类：生成（空图起稿）与编辑/修图（在原图上改）。
+#   公共模型通常一个模型同时具备两种能力（gpt-image 类：generations + edits）；
+#   工作流 API 里生图与修图往往是两个独立 workflow，必须分开指定，不能互相顶替。
+IMAGE_OPERATIONS = ("generate", "edit")
+EDIT_IMAGE_MODES = ("auto", "upload", "base64")
+DEFAULT_EDIT_IMAGE_FIELD = "image"
+
 
 def default_image_profile(profile_id: str) -> dict[str, Any]:
     if profile_id == "workflow":
@@ -71,11 +78,17 @@ def default_image_profile(profile_id: str) -> dict[str, Any]:
             "apiKey": "",
             # model 字段复用为 workflow_id，如 API-B18-Qwenimage2.1
             "model": "",
+            # 修图工作流：与生图是两个 workflow（如 qwen-image-edit）
+            "editModel": "",
+            # 修图工作流接收输入图的字段名与传递方式
+            "editImageField": DEFAULT_EDIT_IMAGE_FIELD,
+            "editImageMode": "auto",
             "steps": 20,
+            "editSteps": 20,
             "megapixels": 1.0,
             "timeoutSec": 900,
         }
-    return {"baseUrl": "", "apiKey": "", "model": "", "timeoutSec": 600}
+    return {"baseUrl": "", "apiKey": "", "model": "", "editModel": "", "timeoutSec": 600}
 
 
 def default_image_config() -> dict[str, Any]:
@@ -103,33 +116,66 @@ SCENE_NEGATIVE_BASE = (
     "people, person, crowd, characters, figures, silhouettes, hands, text, watermark, logo, "
     "blurry, lowres, distorted architecture"
 )
+# 场级空镜的构图框架：只框镜头与环境；画风已由改编阶段并入 scene.imagePrompt，
+# 因此这里不再拼 style，避免同一画风重复两次。
+SCENE_PLATE_PREFIX = (
+    "cinematic establishing shot, film still of an empty location, wide angle, "
+    "environment and set dressing in focus,"
+)
+SCENE_PLATE_SUFFIX = "atmospheric lighting, cinematic composition, high detail, no people, no text"
+
+# 修图指令前缀：编辑时必须锁住原图构图与主体，只改指令要求的部分。
+# 不能复用生图模板——设定图/空镜框架会把「改这一处」变成「重画一张」。
+EDIT_PROMPT_PREFIX = (
+    "edit the provided image; keep the original composition, framing, camera angle, "
+    "layout and subject identity unchanged, apply only the requested change,"
+)
+EDIT_PROMPT_SUFFIX = "consistent style with the source image, no extra subjects, no text"
+
+
+def normalize_edit_image_field(value: Any) -> str:
+    """修图工作流里接收图片的输入字段名（各家 workflow 命名不一，允许配置）。"""
+    text = str(value or "").strip()[:64]
+    return text or DEFAULT_EDIT_IMAGE_FIELD
+
+
+def normalize_edit_image_mode(value: Any) -> str:
+    mode = str(value or "").strip().lower()
+    return mode if mode in EDIT_IMAGE_MODES else "auto"
 
 
 def normalize_image_profile(profile_id: str, value: Any) -> dict[str, Any]:
     profile = default_image_profile(profile_id)
     if isinstance(value, dict):
-        for key in ("baseUrl", "apiKey", "model", "timeoutSec"):
+        for key in ("baseUrl", "apiKey", "model", "editModel", "timeoutSec"):
             if key in value:
                 profile[key] = value[key]
         if profile_id == "workflow":
-            for key in ("steps", "megapixels"):
+            for key in ("steps", "editSteps", "megapixels", "editImageField", "editImageMode"):
                 if key in value:
                     profile[key] = value[key]
+        elif "editImageField" in value:
+            # 公共渠道：多图字段名默认自动试探，只有上游有怪癖时才需要手填。
+            profile["editImageField"] = str(value.get("editImageField") or "").strip()[:64]
     try:
         profile["baseUrl"] = normalize_base_url(str(profile.get("baseUrl", "")))
     except ValueError:
         profile["baseUrl"] = ""
     profile["apiKey"] = str(profile.get("apiKey", "")).strip()
     profile["model"] = str(profile.get("model", "")).strip()
+    profile["editModel"] = str(profile.get("editModel", "")).strip()
     try:
         profile["timeoutSec"] = max(30, min(3600, int(profile.get("timeoutSec") or 600)))
     except (TypeError, ValueError):
         profile["timeoutSec"] = 600
     if profile_id == "workflow":
-        try:
-            profile["steps"] = max(1, min(100, int(profile.get("steps") or 20)))
-        except (TypeError, ValueError):
-            profile["steps"] = 20
+        profile["editImageField"] = normalize_edit_image_field(profile.get("editImageField"))
+        profile["editImageMode"] = normalize_edit_image_mode(profile.get("editImageMode"))
+        for key, fallback in (("steps", 20), ("editSteps", 20)):
+            try:
+                profile[key] = max(1, min(100, int(profile.get(key) or fallback)))
+            except (TypeError, ValueError):
+                profile[key] = fallback
         try:
             profile["megapixels"] = max(0.1, min(16.0, float(profile.get("megapixels") or 1.0)))
         except (TypeError, ValueError):
@@ -154,9 +200,30 @@ def normalize_image_config(value: Any) -> dict[str, Any]:
     return image
 
 
+def image_model_for(profile: dict[str, Any], profile_id: str, operation: str = "generate") -> str:
+    """按操作类型取实际使用的模型 / 工作流 ID。
+
+    公共渠道：一个模型同时具备生图与修图能力，修图未单独配置时复用生图模型。
+    工作流渠道：生图与修图是两个独立 workflow，未配置修图就视为不支持修图——
+    绝不跨用生图工作流，否则会把「拿提示词造图」的工作流当成编辑器跑出无关结果。
+    """
+    if operation != "edit":
+        return str(profile.get("model") or "").strip()
+    edit = str(profile.get("editModel") or "").strip()
+    if edit:
+        return edit
+    if profile_id == "public":
+        return str(profile.get("model") or "").strip()
+    return ""
+
+
+def image_operation_ready(profile: dict[str, Any], profile_id: str, operation: str = "generate") -> bool:
+    # public 需要模型 ID；workflow 需要对应操作的工作流 ID（复用 model / editModel 字段）。
+    return bool(profile.get("baseUrl") and image_model_for(profile, profile_id, operation))
+
+
 def image_ready(profile: dict[str, Any], profile_id: str) -> bool:
-    # public 需要模型 ID；workflow 需要工作流 ID（复用 model 字段）。
-    return bool(profile.get("baseUrl") and profile.get("model"))
+    return image_operation_ready(profile, profile_id, "generate")
 
 
 def public_image_config(raw: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -169,6 +236,16 @@ def public_image_config(raw: dict[str, Any] | None = None) -> dict[str, Any]:
         result["apiKey"] = mask_key(str(profile.get("apiKey", "")))
         result["keySet"] = bool(profile.get("apiKey"))
         result["configured"] = image_ready(profile, pid)
+        result["capabilities"] = {
+            operation: image_operation_ready(profile, pid, operation) for operation in IMAGE_OPERATIONS
+        }
+        # 公共渠道修图模型留空时复用生图模型，前端据此提示「继承」。
+        result["editModelInherited"] = (
+            pid == "public"
+            and not str(profile.get("editModel") or "").strip()
+            and bool(str(profile.get("model") or "").strip())
+        )
+        result["resolvedEditModel"] = image_model_for(profile, pid, "edit")
         channels[pid] = result
     return {"activeChannel": image["activeChannel"], "channels": channels}
 
@@ -190,6 +267,21 @@ def apply_image_patch(image: dict[str, Any], body: dict[str, Any]) -> dict[str, 
         channel_cfg["apiKey"] = ""
     if isinstance(body.get("model"), str):
         channel_cfg["model"] = body["model"].strip()[:200]
+    if isinstance(body.get("editModel"), str):
+        channel_cfg["editModel"] = body["editModel"].strip()[:200]
+    if target == "workflow":
+        if isinstance(body.get("editImageField"), str):
+            channel_cfg["editImageField"] = normalize_edit_image_field(body["editImageField"])
+        if isinstance(body.get("editImageMode"), str):
+            mode = body["editImageMode"].strip().lower()
+            if mode not in EDIT_IMAGE_MODES:
+                raise web.HTTPBadRequest(text="editImageMode 仅支持 auto / upload / base64")
+            channel_cfg["editImageMode"] = mode
+        if "editSteps" in body:
+            try:
+                channel_cfg["editSteps"] = max(1, min(100, int(body["editSteps"])))
+            except (TypeError, ValueError):
+                raise web.HTTPBadRequest(text="editSteps 必须是整数")
     if "steps" in body:
         try:
             channel_cfg["steps"] = max(1, min(100, int(body["steps"])))
@@ -852,6 +944,7 @@ async def upstream_chat(
     temperature: float | None = None,
     disable_thinking: bool | None = None,
     thinking_strategy: str = "",
+    image_data_url: str = "",
 ) -> tuple[str, int, int]:
     base = normalize_base_url(str(config.get("baseUrl", "")))
     if not base:
@@ -865,20 +958,32 @@ async def upstream_chat(
 
     def build_payload(strategy: str) -> dict[str, Any]:
         if protocol == "responses":
+            content: Any = user
+            if image_data_url:
+                content = [
+                    {"type": "input_text", "text": user},
+                    {"type": "input_image", "image_url": image_data_url},
+                ]
             payload: dict[str, Any] = {
                 "model": config["model"],
-                "input": [{"role": "user", "content": user}],
+                "input": [{"role": "user", "content": content}],
                 "max_output_tokens": max_tokens,
                 "temperature": config["temperature"] if temperature is None else temperature,
             }
             if system:
                 payload["instructions"] = system
         else:
+            user_content: Any = user
+            if image_data_url:
+                user_content = [
+                    {"type": "text", "text": user},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ]
             payload = {
                 "model": config["model"],
                 "messages": [
                     {"role": "system", "content": system},
-                    {"role": "user", "content": user},
+                    {"role": "user", "content": user_content},
                 ],
                 "max_tokens": max_tokens,
                 "temperature": config["temperature"] if temperature is None else temperature,
@@ -2782,6 +2887,30 @@ def merge_negative_terms(*parts: str) -> str:
     return ", ".join(terms)
 
 
+def compose_character_prompt(prompt: str, style: str) -> str:
+    """人物设定图提示词：画风 + 形象定稿 + 多视图版式。"""
+    style = text_value(style, 200) or DEFAULT_IMAGE_STYLE
+    return f"{REFERENCE_SHEET_PREFIX} {style}. {text_value(prompt, 1200)}. {REFERENCE_SHEET_SUFFIX}"
+
+
+def compose_scene_plate_prompt(prompt: str) -> str:
+    """场景空镜提示词：只补「无人物的 establishing shot」框架。
+
+    prompt 取自 screenplay.json 的 scene.imagePrompt，画风已在改编阶段并入，
+    因此这里不再拼 style，避免同一画风出现两次。
+    """
+    return f"{SCENE_PLATE_PREFIX} {text_value(prompt, 1200)}. {SCENE_PLATE_SUFFIX}"
+
+
+def compose_edit_prompt(instruction: str) -> str:
+    """修图提示词：锁构图、只改指令要求的部分。
+
+    绝不能复用生图模板——「多视图设定图 / 空镜」框架会把「改这一处」变成「重画一张」，
+    原图的构图与人物身份就丢了。
+    """
+    return f"{EDIT_PROMPT_PREFIX} {text_value(instruction, 1200)}. {EDIT_PROMPT_SUFFIX}"
+
+
 def compose_scene_setting(scene: dict[str, Any], style: str) -> dict[str, Any]:
     """把项目统一画风与空镜底线负向词并入场景设定；没有提示词时保持为空。"""
     description = text_value(scene.get("description"), 400)
@@ -2867,7 +2996,9 @@ def normalize_write_result(
     return acts, scene_info, warnings
 
 
-async def run_screenplay(job_id: str, only_scene_id: str | None = None) -> None:
+async def run_screenplay(
+    job_id: str, only_scene_id: str | None = None, revision_note: str = ""
+) -> None:
     job = JOBS[job_id]
     project_id = job["projectId"]
     project = read_json(project_meta_path(project_id))
@@ -3083,6 +3214,7 @@ async def run_screenplay(job_id: str, only_scene_id: str | None = None) -> None:
                 and isinstance(cached.get("result"), list)
                 and isinstance(cached.get("sceneInfo"), dict)
                 and not only_scene_id
+                and not revision_note
             ):
                 acts = cached["result"]
                 scene_info = cached["sceneInfo"]
@@ -3110,6 +3242,9 @@ async def run_screenplay(job_id: str, only_scene_id: str | None = None) -> None:
                     setting_block=setting_block,
                     body=body,
                 )
+                if revision_note:
+                    # 重写方向放在原文之后：模型先看到本场材料，再按用户方向调整。
+                    user_prompt += "\n\n" + REVISION_BLOCK_TEXT.format(note=revision_note)
                 try:
                     raw = await call_json(
                         job,
@@ -3449,6 +3584,7 @@ async def start_screenplay_job(request: web.Request) -> web.Response:
         raise web.HTTPConflict(text="人物分析报告与当前原文不一致，请重新分析人物后再改编。")
 
     only_scene_id = str(body.get("onlySceneId") or "").strip() or None
+    revision_note = revision_note_of(body.get("revisionNote"))
     doc = body.get("screenplay")
     budget = compute_budget(config)
     units: list[dict[str, Any]] = []
@@ -3545,7 +3681,15 @@ async def start_screenplay_job(request: web.Request) -> web.Response:
         "error": None,
         "cancelRequested": False,
     }
-    log_job(job, f"改编计划：{len(units)} 个规划段 → 场表 → 逐场生成幕" if not scene_row else f"重写第 {scene_row['index']} 场")
+    log_job(
+        job,
+        (
+            f"改编计划：{len(units)} 个规划段 → 场表 → 逐场生成幕"
+            if not scene_row
+            else f"重写第 {scene_row['index']} 场"
+        )
+        + (f"（含修改方向：{revision_note[:40]}…）" if revision_note and len(revision_note) > 40 else (f"（修改方向：{revision_note}）" if revision_note else "")),
+    )
     workspace = new_workspace(job_id)
     try:
         with workspace_scope(workspace):
@@ -3563,7 +3707,9 @@ async def start_screenplay_job(request: web.Request) -> web.Response:
     _launch_job(
         job,
         workspace,
-        lambda current_job_id: run_screenplay(current_job_id, only_scene_id=only_scene_id),
+        lambda current_job_id: run_screenplay(
+            current_job_id, only_scene_id=only_scene_id, revision_note=revision_note
+        ),
     )
     return web.json_response(public_job(job), status=202)
 
@@ -3801,6 +3947,762 @@ async def test_image_config(request: web.Request) -> web.Response:
         )
 
 
+# ───────────────────────── 分镜（幕 → ≤15 秒镜头） ─────────────────────────
+
+STORYBOARD_VERSION = "storyboard-v2"
+# MiniMax H3 的硬限制：单段 4–15 秒、提示词 ≤7000 字符。
+MIN_SHOT_SEC = 4
+MAX_SHOT_SEC = 15
+SHOT_PROMPT_LIMIT = 7000
+SHOT_SIZES = ("ELS", "LS", "MS", "MCU", "CU", "ECU")
+STORYBOARD_SKILL_NAME = "minimax-h3-storyboard"
+SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+
+# 一镜要几帧关键帧：由「画面变化幅度」决定，不是固定三帧。
+# 角色维持一个动作的镜头一帧就够；三帧硬塞进去，既浪费调用，也让相邻帧互相打架。
+KEYFRAME_PLAN_ROLES: dict[int, tuple[str, ...]] = {
+    1: ("first",),
+    2: ("first", "last"),
+    3: ("first", "mid", "last"),
+}
+STILL_CAMERA_WORDS = ("固定", "静止", "定机位", "不动", "static", "locked", "lock-off", "still")
+
+# 技能文件缺失时的兜底：保证功能不因少传一个目录而整体失效。
+STORYBOARD_FALLBACK_SKILL = """你是分镜师与 MiniMax H3 提示词工程师。把剧本的每一幕拆成 4–15 秒的分镜：
+一幕至少一镜，超过 15 秒必须按动作单元拆开；每镜只写一个视觉事件；对白按 3.5 字/秒估算朗读时长。
+videoPrompt 写成一段英文，顺序为「运镜 → 主体外观 → 动作 → 环境光影 → 收尾」，不要编号、秒数、剪辑指令。
+keyframeCount 写 1–3：角色维持一个动作、画面几乎不变的镜头写 1；有明显动作推进写 2；画面大幅变化或需要多帧控制视频写 3。
+只输出 JSON：{"shots":[{"actIndex":1,"durationSec":6,"shotSize":"MS","cameraAngle":"平视","cameraMove":"固定","keyframeCount":1,"keyframeReason":"角色保持一个动作","description":"","action":"","characters":[],"dialogue":[],"narration":"","videoPrompt":"","continuity":""}]}"""
+
+STORYBOARD_OUTPUT_RULE = (
+    '再次强调：只输出一个 JSON 对象 {"shots": [...]}，不要 Markdown 代码块、不要解释、不要寒暄。'
+    "shots 按幕序排列，每一幕至少一个分镜，durationSec 必须是 4–15 的整数。"
+    "每一镜必须给 keyframeCount（1–3 的整数）与 keyframeReason（中文一句，说明为什么需要这么多帧）。"
+)
+
+
+def strip_skill_frontmatter(text: str) -> str:
+    """剥离 SKILL.md 顶部的 YAML frontmatter，只保留正文。"""
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            return text[end + 4 :].lstrip("\n")
+    return text
+
+
+def frontmatter_value(text: str, key: str) -> str:
+    if not text.startswith("---"):
+        return ""
+    end = text.find("\n---", 3)
+    head = text[: end if end != -1 else len(text)]
+    for line in head.splitlines():
+        name, sep, value = line.partition(":")
+        if sep and name.strip() == key:
+            return value.strip().strip('"')
+    return ""
+
+
+def load_skill_body(name: str) -> tuple[str, str]:
+    """读 skills/<name>/SKILL.md，返回 (正文, 版本)；文件缺失返回 ("", "")。"""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", name or ""):
+        return "", ""
+    path = SKILLS_DIR / name / "SKILL.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return "", ""
+    return strip_skill_frontmatter(text).strip(), frontmatter_value(text, "version")
+
+
+def storyboard_system_prompt() -> dict[str, Any]:
+    """技能正文即系统提示词；返回技能元数据供接口回传（前端据此显示加载状态）。"""
+    body, version = load_skill_body(STORYBOARD_SKILL_NAME)
+    loaded = bool(body)
+    if not loaded:
+        body, version = STORYBOARD_FALLBACK_SKILL, "fallback"
+    return {
+        "system": f"{body}\n\n{STORYBOARD_OUTPUT_RULE}",
+        "name": STORYBOARD_SKILL_NAME,
+        "version": version or "unknown",
+        "loaded": loaded,
+        "fingerprint": hashlib.sha256(body.encode("utf-8")).hexdigest()[:12],
+    }
+
+
+def shot_seconds(value: Any, fallback: int = 6) -> int:
+    """时长夹到 H3 可生成区间：4–15 秒整数。"""
+    try:
+        seconds = int(round(float(value)))
+    except (TypeError, ValueError):
+        seconds = fallback
+    return max(MIN_SHOT_SEC, min(MAX_SHOT_SEC, seconds))
+
+
+def normalize_dialogue_lines(value: Any) -> list[dict[str, str]]:
+    lines: list[dict[str, str]] = []
+    for item in value if isinstance(value, list) else []:
+        if isinstance(item, dict):
+            character = text_value(item.get("character"), 40)
+            line = text_value(item.get("line"), 300)
+        elif isinstance(item, str):
+            character, line = "", text_value(item, 300)
+        else:
+            continue
+        if line:
+            lines.append({"character": character, "line": line})
+    return lines[:12]
+
+
+def keyframe_roles_for(count: int) -> list[str]:
+    """帧数 → 具体角色。1 帧只有起幅，2 帧是起幅+落幅（首尾帧），3 帧才是起中落。"""
+    clamped = max(1, min(max(KEYFRAME_PLAN_ROLES), int(count)))
+    return list(KEYFRAME_PLAN_ROLES[clamped])
+
+
+def raw_keyframe_count(row: dict[str, Any]) -> int | None:
+    """模型可能写成 keyframeCount / keyframes / keyframePlan.count，三种都认。"""
+    candidates = [row.get("keyframeCount"), row.get("keyframes")]
+    plan = row.get("keyframePlan")
+    if isinstance(plan, dict):
+        candidates.append(plan.get("count"))
+    elif isinstance(plan, (int, float, str)):
+        candidates.append(plan)
+    for value in candidates:
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def infer_keyframe_count(row: dict[str, Any], seconds: int) -> tuple[int, str]:
+    """模型没给帧数时的兜底推断：机位与主体都不动、时间又短，一帧足够。
+
+    宁可少要一帧，也不要为了凑数生成两张几乎一样的图——那只会让视频参考帧互相打架。
+    """
+    move = str(row.get("cameraMove") or "").strip()
+    still = any(word in move.lower() for word in STILL_CAMERA_WORDS) if move else False
+    if seconds <= 6:
+        return 1, "时长短、画面变化小，一帧足以定住这一镜"
+    if still and seconds <= 9:
+        return 1, "机位固定、动作单一，一帧足以定住这一镜"
+    if seconds >= 11 or not still:
+        return 3, "动作跨度大，需要起中落三帧控制视频走向"
+    return 2, "动作有推进，起幅与落幅两帧即可"
+
+
+def normalize_keyframe_plan(
+    row: dict[str, Any], seconds: int, act_index: int, warnings: list[str]
+) -> dict[str, Any]:
+    """收敛一镜的关键帧计划：帧数夹到 1–3，缺省时按时长与运镜推断。"""
+    given = raw_keyframe_count(row)
+    if given is None:
+        count, reason = infer_keyframe_count(row, seconds)
+        return {"keyframeCount": count, "keyframeRoles": keyframe_roles_for(count), "keyframeReason": reason}
+    clamped = max(1, min(max(KEYFRAME_PLAN_ROLES), given))
+    if clamped != given:
+        warnings.append(f"第 {act_index} 幕有一镜关键帧数量 {given} 超出 1–3，已按 {clamped} 处理")
+    plan = row.get("keyframePlan")
+    reason = text_value(row.get("keyframeReason"), 120)
+    if not reason and isinstance(plan, dict):
+        reason = text_value(plan.get("reason"), 120)
+    return {
+        "keyframeCount": clamped,
+        "keyframeRoles": keyframe_roles_for(clamped),
+        "keyframeReason": reason or ("角色维持一个动作，一帧足够" if clamped == 1 else ""),
+    }
+
+
+def normalize_storyboard(raw: dict[str, Any], scene: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """把模型输出收敛成稳定分镜表：幕号对齐、时长夹取、parts 重编号、缺幕告警。"""
+    warnings: list[str] = []
+    acts = [act for act in scene.get("acts") or [] if isinstance(act, dict)]
+    act_by_index: dict[int, dict[str, Any]] = {}
+    for position, act in enumerate(acts, 1):
+        try:
+            act_index = int(act.get("index") or position)
+        except (TypeError, ValueError):
+            act_index = position
+        act_by_index[act_index] = act
+    if not act_by_index:
+        raise ValueError("场景里没有任何幕，无法拆分镜")
+
+    rows = raw.get("shots")
+    if not isinstance(rows, list):
+        raise ValueError("模型输出缺少 shots 数组")
+    rows = [row for row in rows if isinstance(row, dict)]
+    if not rows:
+        raise ValueError("模型没有拆出任何分镜")
+
+    scene_index = int(scene.get("index") or 0)
+    counts: dict[int, int] = {}
+    shots: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            act_index = int(row.get("actIndex") or 0)
+        except (TypeError, ValueError):
+            act_index = 0
+        act = act_by_index.get(act_index)
+        if act is None:
+            # 模型给了不存在的幕号：挂到第一幕，避免整条结果被丢弃，但要告警。
+            act_index = min(act_by_index)
+            act = act_by_index[act_index]
+            warnings.append(f"有一个分镜的幕号无效，已归到第 {act_index} 幕")
+
+        try:
+            given = int(float(row.get("durationSec")))
+        except (TypeError, ValueError):
+            given = 0
+        seconds = shot_seconds(row.get("durationSec"))
+        if given > MAX_SHOT_SEC:
+            warnings.append(f"第 {act_index} 幕有一镜时长 {given}s 超过 {MAX_SHOT_SEC}s，已按 {MAX_SHOT_SEC}s 处理")
+        elif given and given < MIN_SHOT_SEC:
+            warnings.append(f"第 {act_index} 幕有一镜时长 {given}s 短于 {MIN_SHOT_SEC}s，已按 {MIN_SHOT_SEC}s 处理")
+
+        prompt = text_value(row.get("videoPrompt"), SHOT_PROMPT_LIMIT + 1)
+        if len(prompt) > SHOT_PROMPT_LIMIT:
+            prompt = prompt[:SHOT_PROMPT_LIMIT]
+            warnings.append(f"第 {act_index} 幕有一镜提示词超过 {SHOT_PROMPT_LIMIT} 字符，已截断")
+        if not prompt:
+            warnings.append(f"第 {act_index} 幕有一镜缺少 videoPrompt")
+
+        shot_size = str(row.get("shotSize") or "").strip().upper()
+        if shot_size not in SHOT_SIZES:
+            shot_size = "MS"
+
+        counts[act_index] = counts.get(act_index, 0) + 1
+        plan = normalize_keyframe_plan(row, seconds, act_index, warnings)
+        shots.append(
+            {
+                "id": f"shot-{scene_index:03d}-{len(shots) + 1:02d}",
+                "index": len(shots) + 1,
+                "sceneId": str(scene.get("id") or ""),
+                "sceneIndex": scene_index,
+                "sceneTitle": text_value(scene.get("title"), 80),
+                "sceneSlug": text_value(scene.get("slug"), 120),
+                "actId": str(act.get("id") or ""),
+                "actIndex": act_index,
+                "actHeading": text_value(act.get("heading"), 40) or f"第 {act_index} 幕",
+                "part": counts[act_index],
+                "parts": counts[act_index],
+                "durationSec": seconds,
+                "shotSize": shot_size,
+                "cameraAngle": text_value(row.get("cameraAngle"), 16) or "平视",
+                "cameraMove": text_value(row.get("cameraMove"), 24) or "固定",
+                "description": text_value(row.get("description"), 300),
+                "action": text_value(row.get("action"), 200),
+                "characters": [
+                    text_value(name, 40) for name in row.get("characters") or [] if text_value(name, 40)
+                ][:12],
+                "dialogue": normalize_dialogue_lines(row.get("dialogue")),
+                "narration": text_value(row.get("narration"), 300),
+                "videoPrompt": prompt,
+                "continuity": text_value(row.get("continuity"), 120),
+                # 这一镜要几帧关键帧：由画面变化幅度决定，不是每镜都三帧。
+                **plan,
+            }
+        )
+
+    # parts 总数回填：同一幕拆了几镜，每个分镜都要知道。
+    for shot in shots:
+        shot["parts"] = counts.get(shot["actIndex"], 1)
+
+    missing = [index for index in sorted(act_by_index) if index not in counts]
+    if missing:
+        warnings.append("以下幕没有被拆成任何分镜：" + "、".join(f"第 {index} 幕" for index in missing))
+    return shots, warnings
+
+
+def format_storyboard_act(act: dict[str, Any], index: int) -> str:
+    parts = [f"### 第 {index} 幕 · {text_value(act.get('heading'), 40) or f'第 {index} 幕'}"]
+    beat = text_value(act.get("beat"), 120)
+    if beat:
+        parts.append(f"目的 / 情绪：{beat}")
+    characters = [text_value(name, 40) for name in act.get("characters") or [] if text_value(name, 40)]
+    if characters:
+        parts.append("出场人物：" + "、".join(characters[:12]))
+    action = [text_value(row, 200) for row in act.get("action") or [] if text_value(row, 200)]
+    if action:
+        parts.append("动作：\n" + "\n".join(f"- {row}" for row in action[:20]))
+    narration = [text_value(row, 200) for row in act.get("narration") or [] if text_value(row, 200)]
+    if narration:
+        parts.append("旁白：\n" + "\n".join(f"- {row}" for row in narration[:10]))
+    dialogue = normalize_dialogue_lines(act.get("dialogue"))
+    if dialogue:
+        lines = [
+            f"- {item['character'] + '：' if item['character'] else ''}「{item['line']}」" for item in dialogue
+        ]
+        parts.append("对白：\n" + "\n".join(lines))
+    quote = text_value(act.get("sourceQuote"), 200)
+    if quote:
+        parts.append(f"原文锚点：{quote}")
+    return "\n".join(parts)
+
+
+def build_storyboard_user(
+    scene: dict[str, Any],
+    acts: list[dict[str, Any]],
+    cast: list[dict[str, Any]],
+    style: str,
+    overall_setting: str = "",
+    revision: str = "",
+) -> str:
+    interior = "内景" if scene.get("interior") else "外景"
+    # 项目整体设定是这一部戏的改编方向与倾向性：分镜的节奏、景别偏好、
+    # 尺度与情绪都必须顺着它走，否则同一部戏的角色/剧本/分镜会各写一套。
+    setting_block = ""
+    if overall_setting:
+        setting_block = f"【项目整体设定 · 分镜节奏与画面取向需遵循】\n{overall_setting}\n\n"
+    revision_block = ""
+    if revision:
+        revision_block = REVISION_BLOCK_TEXT.format(note=revision) + "\n\n"
+    lines = [
+        revision_block + setting_block + "请为下面这一场戏生成分镜表。",
+        "",
+        f"场景：第 {scene.get('index') or '?'} 场《{text_value(scene.get('title'), 60)}》",
+        f"场景头：{text_value(scene.get('slug'), 120)}",
+        f"地点 / 时间：{text_value(scene.get('location'), 60)} · {text_value(scene.get('timeOfDay'), 20)} · {interior}",
+        f"项目画风：{style}",
+    ]
+    synopsis = text_value(scene.get("synopsis"), 400)
+    if synopsis:
+        lines.append(f"场次梗概：{synopsis}")
+    description = text_value(scene.get("description"), 600)
+    if description:
+        lines.append(f"场级环境：{description}")
+    if cast:
+        roster = []
+        for person in cast[:24]:
+            name = text_value(person.get("name"), 40)
+            if not name:
+                continue
+            identity = text_value(person.get("identity"), 60)
+            roster.append(f"- {name}：{identity}" if identity else f"- {name}")
+        if roster:
+            lines.append("人物表：\n" + "\n".join(roster))
+    lines.append("")
+    lines.append(
+        f"本场共 {len(acts)} 幕，必须全部覆盖、顺序不变。"
+        f"单镜 {MIN_SHOT_SEC}–{MAX_SHOT_SEC} 秒（MiniMax H3 限制），画幅 9:16 竖屏；"
+        "对白按每秒 3.5 字估算朗读时间。"
+    )
+    lines.append("")
+    for position, act in enumerate(acts, 1):
+        lines.append(format_storyboard_act(act, position))
+        lines.append("")
+    lines.append(
+        "按「动作单元」拆镜，不要按句子平均切：一段连续动作只给一镜，"
+        "只有机位/景别/空间发生真实变化、或时长超过 15 秒时才另起一镜，"
+        "宁可少拆几镜，也不要为了凑数把同一动作切成几段几乎相同的画面。"
+    )
+    lines.append(
+        "每一镜还要判断它需要几帧关键帧（keyframeCount，1–3）："
+        "角色持续一个动作、画面几乎不变的镜头写 1；"
+        "有明确动作推进、首尾状态不同写 2；"
+        "机位/景别大幅变化或动作过程复杂、需要多帧约束视频走向写 3。"
+        "keyframeReason 用一句中文说明依据。"
+    )
+    lines.append("按技能里的 JSON 契约输出 shots 数组。")
+    return "\n".join(lines)
+
+
+async def generate_storyboard_scene(request: web.Request) -> web.Response:
+    """无状态分镜生成：一场戏的全部幕 → 分镜表（每镜 ≤15 秒，含 H3 视频提示词）。
+
+    技能正文（skills/minimax-h3-storyboard/SKILL.md）直接作为系统提示词，
+    换技能即换生成行为；服务端不读项目、不落盘。
+    项目整体设定（overallSetting）随请求进来，作为本片的改编方向与画面取向——
+    角色、剧本、分镜三个阶段吃的是同一份设定，倾向性才一致。
+    """
+    body = await json_body(request)
+    scene = body.get("scene")
+    if not isinstance(scene, dict):
+        raise web.HTTPBadRequest(text="缺少场景数据：需要 scene 对象")
+    acts = [act for act in scene.get("acts") or [] if isinstance(act, dict)]
+    if not acts:
+        raise web.HTTPBadRequest(text="该场次还没有幕，请先完成剧本改编")
+    config = load_config()
+    if not config_ready(config):
+        raise web.HTTPBadRequest(text="文本模型尚未配置，请先填写服务地址与模型名")
+    style = str(body.get("style") or "").strip()[:200] or DEFAULT_IMAGE_STYLE
+    cast = [row for row in body.get("characters") or [] if isinstance(row, dict)]
+    overall_setting = str(body.get("overallSetting") or "").strip()[:2000]
+    revision = revision_note_of(body.get("revisionNote"))
+    setting_hash = hashlib.sha256(overall_setting.encode("utf-8")).hexdigest()[:12]
+    skill = storyboard_system_prompt()
+    user = build_storyboard_user(scene, acts, cast, style, overall_setting, revision)
+    max_tokens = min(16000, max(4096, 900 + 700 * len(acts)))
+    started = time.time()
+    raw_text, prompt_tokens, completion_tokens = await upstream_chat(
+        config,
+        skill["system"],
+        user,
+        max_tokens=max_tokens,
+        temperature=0.5,
+    )
+    try:
+        data = parse_json_object(raw_text)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=f"模型输出不是合法 JSON：{exc}") from exc
+    shots, warnings = normalize_storyboard(data, scene)
+    total_duration = sum(shot["durationSec"] for shot in shots)
+    covered = {shot["actIndex"] for shot in shots}
+    split_acts = len({shot["actIndex"] for shot in shots if shot["parts"] > 1})
+    keyframe_total = sum(int(shot.get("keyframeCount") or 1) for shot in shots)
+    return web.json_response(
+        {
+            "ok": True,
+            "version": STORYBOARD_VERSION,
+            "sceneId": str(scene.get("id") or ""),
+            "sceneIndex": int(scene.get("index") or 0),
+            "shots": shots,
+            "warnings": warnings,
+            "stats": {
+                "shots": len(shots),
+                "acts": len(acts),
+                "actsCovered": len(covered),
+                "actsSplit": split_acts,
+                "totalDurationSec": total_duration,
+                "maxShotSec": max((shot["durationSec"] for shot in shots), default=0),
+                # 关键帧不是固定三帧：这里给出这一场实际需要的总帧数。
+                "keyframes": keyframe_total,
+                "singleFrameShots": sum(1 for shot in shots if int(shot.get("keyframeCount") or 1) == 1),
+            },
+            "setting": {"present": bool(overall_setting), "hash": setting_hash, "chars": len(overall_setting)},
+            "skill": {key: skill[key] for key in ("name", "version", "loaded", "fingerprint")},
+            "limits": {"minShotSec": MIN_SHOT_SEC, "maxShotSec": MAX_SHOT_SEC, "promptLimit": SHOT_PROMPT_LIMIT},
+            "model": config.get("model"),
+            "latencyMs": int((time.time() - started) * 1000),
+            "promptTokens": prompt_tokens,
+            "completionTokens": completion_tokens,
+            "createdAt": now_ms(),
+        }
+    )
+
+
+async def get_storyboard_skill(_: web.Request) -> web.Response:
+    """技能自述：前端据此显示「已加载 / 兜底」与时长上限，避免界面写死。"""
+    skill = storyboard_system_prompt()
+    return web.json_response(
+        {
+            "name": skill["name"],
+            "skillVersion": skill["version"],
+            "loaded": skill["loaded"],
+            "fingerprint": skill["fingerprint"],
+            "chars": len(skill["system"]),
+            "limits": {"minShotSec": MIN_SHOT_SEC, "maxShotSec": MAX_SHOT_SEC, "promptLimit": SHOT_PROMPT_LIMIT},
+            "contractVersion": STORYBOARD_VERSION,
+        }
+    )
+
+
+# ───────────────────────── 关键帧（分镜静帧 / 参考帧） ─────────────────────────
+
+# 一个分镜的关键帧：起幅给出开场状态，落幅给出收尾状态，中段是动作高点。
+# 三帧既是故事板，也是视频生成的参考帧——因此必须同一主体、同一场景、同一光位。
+KEYFRAME_ROLES = ("first", "mid", "last")
+KEYFRAME_ROLE_LABELS = {"first": "起幅", "mid": "中段", "last": "落幅"}
+DEFAULT_KEYFRAME_ROLE = "first"
+
+KEYFRAME_PREFIX = "cinematic film still, a single frozen frame, no motion blur,"
+KEYFRAME_ROLE_CLAUSE = {
+    "first": "the opening instant of the shot, the subject holding the starting pose before the action begins,",
+    "mid": "the decisive middle instant of the shot, the action at its peak,",
+    "last": "the closing instant of the shot, the action settled into its end pose,",
+}
+KEYFRAME_SUFFIX = (
+    "consistent character identity and wardrobe, consistent location and lighting, "
+    "no text, no watermark, no border, no split screen, no storyboard layout"
+)
+# 从既有帧推进动作时用：锁构图、锁主体，只把动作推进到指定瞬间。
+KEYFRAME_EDIT_MOMENT = {
+    "first": "the opening instant, before the action starts",
+    "mid": "the decisive middle instant, the action at its peak",
+    "last": "the final instant, the action settled into its end pose",
+}
+KEYFRAME_NEGATIVE = (
+    "motion blur, collage, split screen, multiple panels, storyboard grid, "
+    "text, watermark, deformed hands, extra fingers"
+)
+
+# 镜别缩写模型不一定认识，关键帧提示词里换成英文全称。
+SHOT_SIZE_ENGLISH = {
+    "ELS": "extreme long shot",
+    "LS": "long shot",
+    "MS": "medium shot",
+    "MCU": "medium close-up",
+    "CU": "close-up",
+    "ECU": "extreme close-up",
+}
+
+
+def normalize_keyframe_role(value: Any) -> str:
+    role = str(value or "").strip().lower()
+    return role if role in KEYFRAME_ROLES else DEFAULT_KEYFRAME_ROLE
+
+
+def keyframe_source_text(shot: dict[str, Any], limit: int = 1600) -> str:
+    """取分镜里最适合描述画面的那段文字：优先英文 H3 提示词，其次中文描述。"""
+    return text_value(shot.get("videoPrompt") or shot.get("description") or "", limit)
+
+
+# ── 重新生成的修改方向（用户可留空的理由） ─────────────────────────
+# 重做类操作（重写剧本 / 重拆分镜 / 重生成关键帧与参考图）都允许带一句修改方向：
+# 留空 = 按原提示词直接重做；填了 = 并入提示词，让模型沿方向改，而不是随机换一批。
+REVISION_CLAUSE_EN = "follow the user's revision direction: {note};"
+REVISION_BLOCK_TEXT = "【重新生成方向 · 用户要求，必须遵循】\n{note}"
+
+
+def revision_note_of(value: Any, limit: int = 400) -> str:
+    """从请求体里取修改方向：转字符串 + 截断；空串表示没有方向。"""
+    return text_value(value, limit)
+
+
+def compose_keyframe_prompt(
+    role: str, shot: dict[str, Any], style: str = "", revision: str = ""
+) -> str:
+    """关键帧提示词：把「一段时间内的运动」冻结成「某一瞬间的一帧」。
+
+    句式顺序与技能里的 H3 规则一致：时间点 → 镜别 → 主体与动作 → 环境 → 约束。
+    画风由用户传入（项目统一画风），空镜/设定图的模板不能复用——它们会改构图。
+    """
+    role = normalize_keyframe_role(role)
+    shot_size = str(shot.get("shotSize") or "").strip().upper()
+    framing = SHOT_SIZE_ENGLISH.get(shot_size, "")
+    parts = [KEYFRAME_PREFIX, KEYFRAME_ROLE_CLAUSE[role]]
+    if framing:
+        parts.append(f"{framing},")
+    style_text = text_value(style, 200)
+    if style_text:
+        parts.append(f"{style_text}.")
+    parts.append(f"{keyframe_source_text(shot)}.")
+    if revision:
+        parts.append(REVISION_CLAUSE_EN.format(note=revision))
+    parts.append(KEYFRAME_SUFFIX)
+    return " ".join(part for part in parts if part)
+
+
+def compose_keyframe_edit_prompt(
+    role: str, shot: dict[str, Any], revision: str = ""
+) -> str:
+    """在已有关键帧上推进动作：锁住构图/主体/场景，只挪到另一个瞬间。
+
+    三帧分开做文生图会导致人物长相、服装、光位全变，参考帧就失去意义；
+    落幅与中段因此走修图通道，从起幅推进过去。
+    """
+    role = normalize_keyframe_role(role)
+    prompt = (
+        f"{EDIT_PROMPT_PREFIX} advance the action inside the same shot to {KEYFRAME_EDIT_MOMENT[role]}, "
+        f"following the shot description: {keyframe_source_text(shot, 1200)}."
+    )
+    if revision:
+        prompt += f" {REVISION_CLAUSE_EN.format(note=revision)}"
+    return f"{prompt} {EDIT_PROMPT_SUFFIX}"
+
+
+# 多图参考：角色设定图定义长相与服装，场景空镜定义空间与光线。
+# 参考图是「素材」不是「底稿」——所以不能复用修图模板里的「保持原构图」，否则会照抄设定图版式。
+KEYFRAME_REFERENCE_INTRO = (
+    "create one new cinematic film still, using the provided images only as visual references:"
+)
+# 按实际给了哪类参考图拼句子：只给空镜却提「角色参考」，模型会自己补一个不存在的人。
+KEYFRAME_REFERENCE_CLAUSE = {
+    "character": "character reference defines face, hairstyle and wardrobe",
+    "scene": "location reference defines architecture, materials, props, season and lighting",
+}
+KEYFRAME_REFERENCE_GUARD = (
+    "do not copy the reference layout, do not output a character sheet, "
+    "multiple views or a contact sheet"
+)
+KEYFRAME_REFERENCE_LOCK = {
+    "character": "identity consistent with the character reference",
+    "scene": "space and lighting consistent with the location reference",
+}
+KEYFRAME_REFERENCE_SUFFIX = "no text, no watermark, no border, no split screen, no collage"
+KEYFRAME_REFERENCE_ROLES = ("character", "scene", "other")
+KEYFRAME_REFERENCE_LIMIT = 4
+KEYFRAME_ROLE_LABEL_EN = {"character": "character reference", "scene": "location reference"}
+# 拒绝降级生成的理由：宁可报错，也不产出一张脸不对的帧。
+KEYFRAME_MISSING_REFERENCE = (
+    "本镜有角色（{names}）但没有角色设定图：纯文字生成出来的脸一定不是这个角色，已拒绝生成。"
+    "先到「角色」页生成设定图（images/<角色ID>.png）再重试"
+)
+
+
+def keyframe_reference_gap(
+    shot: dict[str, Any],
+    has_anchor: bool,
+    references: list[dict[str, Any]],
+    require_references: bool,
+) -> str:
+    """判断这一帧是否「没有参考图却硬要生成」；返回拒绝理由，空字符串表示放行。
+
+    锚图本身就是主体来源，有锚图时不要求参考图（中段/落幅因此不会被拦住）；
+    空镜镜头里没有人物可参考，也不该被这条拦住。
+    """
+    if has_anchor or references:
+        return ""
+    names = "、".join(
+        str(name).strip() for name in (shot.get("characters") or []) if str(name).strip()
+    )
+    if not names or not require_references:
+        return ""
+    return KEYFRAME_MISSING_REFERENCE.format(names=names)
+
+
+def normalize_keyframe_references(value: Any) -> list[dict[str, Any]]:
+    """关键帧参考图：角色设定图 / 场景空镜。解码后按顺序保留，最多 4 张。"""
+    rows: list[dict[str, Any]] = []
+    for item in value if isinstance(value, list) else []:
+        if not isinstance(item, dict):
+            continue
+        raw = str(item.get("image") or "").strip()
+        if not raw:
+            continue
+        role = str(item.get("role") or "other").strip().lower()
+        if role not in KEYFRAME_REFERENCE_ROLES:
+            role = "other"
+        blob, mime = decode_image_payload({"image": raw})
+        rows.append(
+            {
+                "role": role,
+                "id": str(item.get("id") or "").strip()[:64],
+                "bytes": blob,
+                "mime": mime,
+            }
+        )
+        if len(rows) >= KEYFRAME_REFERENCE_LIMIT:
+            break
+    return rows
+
+
+def compose_keyframe_reference_prompt(
+    role: str, shot: dict[str, Any], roles: list[str], style: str = "", revision: str = ""
+) -> str:
+    """有参考图时的第一帧提示词：参考图定人定景，构图与瞬间按分镜来。"""
+    role = normalize_keyframe_role(role)
+    labels = [KEYFRAME_ROLE_LABEL_EN.get(item, "reference") for item in roles] or ["reference"]
+    order = ", ".join(f"image {index + 1} is the {label}" for index, label in enumerate(labels))
+    kinds = [item for item in ("character", "scene") if item in roles]
+    if not kinds:
+        kinds = ["character", "scene"]
+    clauses = "; ".join(KEYFRAME_REFERENCE_CLAUSE[kind] for kind in kinds)
+    shot_size = str(shot.get("shotSize") or "").strip().upper()
+    framing = SHOT_SIZE_ENGLISH.get(shot_size, "")
+    parts = [f"{KEYFRAME_REFERENCE_INTRO} {clauses}; {KEYFRAME_REFERENCE_GUARD},", f"{order},", KEYFRAME_ROLE_CLAUSE[role]]
+    if framing:
+        parts.append(f"{framing},")
+    style_text = text_value(style, 200)
+    if style_text:
+        parts.append(f"{style_text}.")
+    parts.append(f"{keyframe_source_text(shot)}.")
+    if revision:
+        parts.append(REVISION_CLAUSE_EN.format(note=revision))
+    lock = ", ".join(KEYFRAME_REFERENCE_LOCK[kind] for kind in kinds)
+    parts.append(f"a single frame, {lock}, {KEYFRAME_REFERENCE_SUFFIX}")
+    return " ".join(part for part in parts if part)
+
+
+# ───────────────────────── 视频任务装配（契约待定） ─────────────────────────
+
+# 只装配、不调用任何厂商接口：视频生成的请求格式还没定，这里先固定「一个视频任务由
+# 什么构成」——分镜提示词 + 时长 + 有序参考帧，厂商字段一律不进这个结构。
+VIDEO_TASK_VERSION = "video-task-v1"
+VIDEO_REFERENCE_LIMIT = 9
+VIDEO_REFERENCE_ROLES = ("first", "mid", "last", "reference")
+
+
+def normalize_video_reference(value: Any, order: int) -> tuple[dict[str, Any], bool]:
+    """单个参考帧：有图就解码校验并算指纹，只有尺寸声明时记为未校验。
+
+    返回 (参考帧描述, 是否带了真实图片)。
+    """
+    if not isinstance(value, dict):
+        raise web.HTTPBadRequest(text="references 里每一项都必须是对象")
+    role = str(value.get("role") or "").strip().lower()
+    if role not in VIDEO_REFERENCE_ROLES:
+        role = "reference"
+    raw_image = str(value.get("image") or "").strip()
+    if raw_image:
+        blob, mime = decode_image_payload({"image": raw_image})
+        return (
+            {
+                "order": order,
+                "role": role,
+                "mime": mime,
+                "bytes": len(blob),
+                "sha256": hashlib.sha256(blob).hexdigest()[:16],
+                "verified": True,
+            },
+            True,
+        )
+    try:
+        declared = int(value.get("bytes") or 0)
+    except (TypeError, ValueError):
+        declared = 0
+    if declared <= 0:
+        raise web.HTTPBadRequest(text=f"第 {order} 个参考帧既没有 image，也没有有效的 bytes 声明")
+    return (
+        {
+            "order": order,
+            "role": role,
+            "mime": str(value.get("mime") or "image/png")[:60],
+            "bytes": declared,
+            "sha256": "",
+            "verified": False,
+        },
+        False,
+    )
+
+
+def assemble_video_task(body: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """把一个分镜装配成视频任务描述；只做结构校验，不产出厂商请求体。"""
+    warnings: list[str] = []
+    shot_id = str(body.get("shotId") or "shot").strip()[:64]
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        raise web.HTTPBadRequest(text="缺少分镜提示词（prompt）")
+    if len(prompt) > SHOT_PROMPT_LIMIT:
+        warnings.append(f"提示词 {len(prompt)} 字符，超过 {SHOT_PROMPT_LIMIT} 上限，已截断")
+        prompt = prompt[:SHOT_PROMPT_LIMIT]
+    raw_duration = body.get("durationSec")
+    try:
+        seconds = int(round(float(raw_duration)))
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="缺少或非法的 durationSec")
+    clamped = shot_seconds(seconds, seconds)
+    if clamped != seconds:
+        warnings.append(f"时长 {seconds}s 超出 {MIN_SHOT_SEC}–{MAX_SHOT_SEC}s，已夹到 {clamped}s")
+
+    rows = body.get("references")
+    rows = rows if isinstance(rows, list) else []
+    references: list[dict[str, Any]] = []
+    with_image = 0
+    for order, row in enumerate(rows[:VIDEO_REFERENCE_LIMIT], 1):
+        reference, verified = normalize_video_reference(row, order)
+        references.append(reference)
+        with_image += 1 if verified else 0
+    if len(rows) > VIDEO_REFERENCE_LIMIT:
+        warnings.append(f"参考帧 {len(rows)} 张，超过 {VIDEO_REFERENCE_LIMIT} 张上限，只取前 {VIDEO_REFERENCE_LIMIT} 张")
+    if not references:
+        warnings.append("没有参考帧：任务只有提示词，人物与场景一致性由模型自由发挥")
+
+    task = {
+        "contractVersion": VIDEO_TASK_VERSION,
+        "shotId": shot_id,
+        "durationSec": clamped,
+        "prompt": prompt,
+        "promptLength": len(prompt),
+        "references": references,
+        "referenceCount": len(references),
+        "verifiedReferenceCount": with_image,
+        # 刻意留空：视频生成的厂商请求体（模型名、分辨率、帧率、字段名）还没定。
+        "vendorContract": None,
+        "createdAt": now_ms(),
+    }
+    return task, warnings
+
+
 # ───────────────────────── 人物参考图生成 ─────────────────────────
 
 IMAGE_SIZES = {
@@ -3889,6 +4791,11 @@ async def generate_image_public(
             if len(not_found_paths) == 2:
                 raise UpstreamError(f"生图接口不可用（两个路径均 404）：{last_error[:200]}")
             raise UpstreamError(f"生图接口连续 3 次失败：{last_error or '未知错误'}")
+    return await _image_bytes_from_payload(data, timeout, "生图")
+
+
+async def _image_bytes_from_payload(data: dict[str, Any], timeout: float, label: str) -> bytes:
+    """解析 images/* 响应：优先 b64_json，回退下载 url。"""
     item = (data.get("data") or [{}])[0]
     if isinstance(item, dict) and item.get("b64_json"):
         return base64.b64decode(item["b64_json"])
@@ -3897,9 +4804,191 @@ async def generate_image_public(
         async with aiohttp.ClientSession() as session:
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=max(timeout, 120))) as response:
                 if response.status != 200:
-                    raise UpstreamError(f"下载生图结果 HTTP {response.status}")
+                    raise UpstreamError(f"下载{label}结果 HTTP {response.status}")
                 return await response.read()
-    raise UpstreamError("生图响应中没有图片数据（b64_json / url 均缺失）")
+    detail = ""
+    for key in ("message", "error", "detail", "msg"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            detail = f"：{value.strip()[:300]}"
+            break
+    raise UpstreamError(f"{label}响应中没有图片数据（b64_json / url 均缺失）{detail}")
+
+
+EDIT_FIELD_PATHS = ("/v1/images/edits", "/images/edits")
+# 上游「没认出参考图」时常见的措辞：这类 400 换字段写法往往就能过。
+EDIT_FIELD_HINTS = re.compile(r"image|file|array|list|multipart|参考图|图片|上传", re.I)
+
+
+def edit_field_strategies(cfg: dict[str, Any], count: int) -> list[str]:
+    """多图字段写法候选，按通用度排序；配置了 editImageField 就优先用它。
+
+    repeat:image   OpenAI 官方多图写法：同一个 `image` 字段重复 N 次；
+    repeat:images  少数实现用复数键装整个数组；
+    repeat:image[] 部分网关 / SDK 的写法；
+    indexed:image  只认 `image1` / `image2` 的实现，最后的兜底。
+    """
+    configured = str(cfg.get("editImageField") or "").strip()
+    strategies: list[str] = []
+    if configured and re.fullmatch(r"[A-Za-z0-9_\-\[\]]{1,64}", configured):
+        strategies.append(f"repeat:{configured}")
+    strategies.append("repeat:image")
+    if count > 1:
+        strategies += ["repeat:image[]", "repeat:images", "indexed:image"]
+    return list(dict.fromkeys(strategies))
+
+
+def edit_field_names(strategy: str, count: int) -> list[str]:
+    """把写法展开成每张图对应的字段名。"""
+    kind, _, name = strategy.partition(":")
+    if kind == "indexed":
+        return [f"{name}{index}" for index in range(1, count + 1)]
+    return [name] * count
+
+
+async def _post_edit_once(
+    session: aiohttp.ClientSession,
+    *,
+    url: str,
+    headers: dict[str, str],
+    model: str,
+    prompt: str,
+    negative: str,
+    images: list[tuple[bytes, str]],
+    field_names: list[str],
+    timeout: float,
+) -> tuple[str, bytes | None, str]:
+    """发一次 images/edits，返回 (结果类型, 图片, 说明)。
+
+    结果类型：
+      ok        拿到图了；
+      retry     网络 / 超时 / 5xx，整轮重试有意义；
+      next      这个字段写法上游不认（400 提到 image/file，或 200 却没图），换写法；
+      notfound  路径不存在；
+      fatal     其他错误，直接上报。
+    """
+    form = aiohttp.FormData()
+    form.add_field("model", model)
+    form.add_field("prompt", prompt)
+    if negative:
+        form.add_field("negative_prompt", negative[:2000])
+    single = len(images) == 1
+    for index, ((blob, mime), field_name) in enumerate(zip(images, field_names), 1):
+        form.add_field(
+            field_name,
+            blob,
+            # 单图沿用 source.png（与原行为一致），多图按序编号便于上游区分。
+            filename="source.png" if single else f"reference-{index}.png",
+            content_type=mime or "image/png",
+        )
+    form.add_field("n", "1")
+    try:
+        async with session.post(
+            url,
+            data=form,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as response:
+            body_text = await response.text()
+            status = response.status
+    except aiohttp.ClientError as exc:
+        return ("retry", None, f"无法连接修图服务：{type(exc).__name__}: {exc}")
+    except asyncio.TimeoutError:
+        return ("retry", None, "修图请求超时，可在生图配置里调大超时秒数")
+    if status == 404:
+        return ("notfound", None, "HTTP 404")
+    if status == 200:
+        try:
+            data = json.loads(body_text)
+        except json.JSONDecodeError:
+            return ("next", None, f"修图接口返回非 JSON：{body_text[:200]}")
+        try:
+            return ("ok", await _image_bytes_from_payload(data, timeout, "修图"), "")
+        except UpstreamError as exc:
+            # 200 却没有图：多半是它压根没认这个字段（常见回一句「请重新上传参考图」的话术）
+            return ("next", None, str(exc))
+    if status in RETRYABLE_IMAGE_STATUS:
+        return ("retry", None, brief_upstream_error(status, body_text))
+    if status in (400, 415, 422) and EDIT_FIELD_HINTS.search(body_text):
+        return ("next", None, brief_upstream_error(status, body_text))
+    return ("fatal", None, brief_upstream_error(status, body_text))
+
+
+async def edit_image_public(
+    cfg: dict[str, Any],
+    prompt: str,
+    negative: str,
+    images: list[tuple[bytes, str]],
+    timeout: float,
+    report: dict[str, Any] | None = None,
+) -> bytes:
+    """公共修图通道：OpenAI 兼容 images/edits（multipart），支持多张输入图。
+
+    多图字段按 `edit_field_strategies` 依次尝试：重复 `image`（OpenAI 官方写法）→
+    重复 `image[]` → `image1/image2`；上游 400 提到 image、或干脆 200 却没图
+    （常见于「没认出参考图，回一句请重新上传」的网关）都算这一种写法不成立，换下一种。
+    多图既能做「在原图上改」，也能做「拿角色图 + 场景图当参考合成一张新帧」。
+    不传 size / response_format：各实现对这两个参数支持度不一，缺省让上游按输入图输出。
+    """
+    if not images:
+        raise UpstreamError("修图请求缺少输入图")
+    base = cfg.get("baseUrl", "")
+    model = image_model_for(cfg, "public", "edit")
+    if not base or not model:
+        raise UpstreamError("公共通道未配置调用地址或修图模型")
+    headers = {"Authorization": f"Bearer {cfg.get('apiKey', '')}"} if cfg.get("apiKey") else {}
+    strategies = edit_field_strategies(cfg, len(images))
+    async with aiohttp.ClientSession() as session:
+        last_error = ""
+        not_found_paths: list[str] = []
+        tried: list[str] = []
+        attempt = 0
+        while attempt < 3:
+            if attempt:
+                await asyncio.sleep(2 * attempt)
+            transient = ""
+            for strategy in strategies:
+                field_names = edit_field_names(strategy, len(images))
+                for path in EDIT_FIELD_PATHS:
+                    kind, png, message = await _post_edit_once(
+                        session,
+                        url=f"{base}{path}",
+                        headers=headers,
+                        model=model,
+                        prompt=prompt,
+                        negative=negative,
+                        images=images,
+                        field_names=field_names,
+                        timeout=timeout,
+                    )
+                    if kind == "ok" and png is not None:
+                        if report is not None:
+                            # 让上层把「最后用哪种写法成功」写进响应头，排查上游怪癖时有用。
+                            report["field"] = strategy
+                            report["attempts"] = ", ".join(dict.fromkeys(tried + [strategy]))
+                        return png
+                    if kind == "notfound":
+                        not_found_paths.append(path)
+                        continue
+                    last_error = message
+                    if kind == "retry":
+                        transient = message
+                        break
+                    if kind == "next":
+                        tried.append(strategy)
+                        break
+                    raise UpstreamError(f"修图接口 {message}")
+                if transient:
+                    break
+            if not transient:
+                break
+            attempt += 1
+        if len(set(not_found_paths)) >= 2:
+            raise UpstreamError(
+                f"该服务没有 images/edits 修图端点（两个路径均 404）：{last_error[:200]}"
+            )
+        hint = f"（已尝试写法 {', '.join(dict.fromkeys(tried))}）" if tried else ""
+        raise UpstreamError(f"修图接口没有返回图片：{last_error or '未知错误'}{hint}")
 
 
 def workflow_aspect_ratio(width: int, height: int) -> str:
@@ -3912,90 +5001,71 @@ def workflow_aspect_ratio(width: int, height: int) -> str:
     return "1:1 (Square)"
 
 
-async def generate_image_workflow(
-    cfg: dict[str, Any], prompt: str, negative: str, width: int, height: int, timeout: float
-) -> bytes:
-    """工作流 API 通道：/api/workflow/generate → 轮询 /api/workflow/result → 下载图片。"""
-    base = normalize_base_url(cfg.get("baseUrl", ""))
-    if not base:
-        raise UpstreamError("未填写工作流 API 服务地址")
-    workflow_id = str(cfg.get("model") or "").strip()
-    if not workflow_id:
-        raise UpstreamError("未选择工作流 ID（workflow_id）")
-    input_values = {
-        "steps": max(1, min(100, int(cfg.get("steps") or 20))),
-        "prompt": prompt[:4000],
-        "negative_prompt": negative[:2000],
-        "aspect_ratio": workflow_aspect_ratio(width, height),
-        "megapixels": max(0.1, min(16.0, float(cfg.get("megapixels") or 1.0))),
-    }
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.post(
-                f"{base}/api/workflow/generate",
-                json={"workflow_id": workflow_id, "input_values": input_values},
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as response:
-                body_text = await response.text()
-                if response.status != 200:
-                    raise UpstreamError(f"工作流提交 HTTP {response.status}: {body_text[:300]}")
-                queued = json.loads(body_text)
-        except asyncio.TimeoutError as exc:
-            raise UpstreamError("提交工作流任务超时") from exc
-        except aiohttp.ClientError as exc:
-            raise UpstreamError(f"无法连接工作流 API：{type(exc).__name__}: {exc}") from exc
-        except json.JSONDecodeError as exc:
-            raise UpstreamError(f"工作流提交返回非 JSON：{body_text[:200]}") from exc
-        if not queued.get("success"):
-            raise UpstreamError(
-                f"工作流提交失败：{json.dumps(queued, ensure_ascii=False, default=str)[:400]}"
-            )
-        prompt_id = str(queued.get("prompt_id") or "")
-        if not prompt_id:
-            raise UpstreamError(
-                f"工作流未返回 prompt_id：{json.dumps(queued, ensure_ascii=False, default=str)[:300]}"
-            )
+async def _workflow_submit(
+    session: aiohttp.ClientSession, base: str, workflow_id: str, input_values: dict[str, Any]
+) -> str:
+    """提交工作流任务，返回 prompt_id。"""
+    body_text = ""
+    try:
+        async with session.post(
+            f"{base}/api/workflow/generate",
+            json={"workflow_id": workflow_id, "input_values": input_values},
+            timeout=aiohttp.ClientTimeout(total=60),
+        ) as response:
+            body_text = await response.text()
+            if response.status != 200:
+                raise UpstreamError(f"工作流提交 HTTP {response.status}: {body_text[:300]}")
+            queued = json.loads(body_text)
+    except asyncio.TimeoutError as exc:
+        raise UpstreamError("提交工作流任务超时") from exc
+    except aiohttp.ClientError as exc:
+        raise UpstreamError(f"无法连接工作流 API：{type(exc).__name__}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise UpstreamError(f"工作流提交返回非 JSON：{body_text[:200]}") from exc
+    if not queued.get("success"):
+        raise UpstreamError(f"工作流提交失败：{json.dumps(queued, ensure_ascii=False, default=str)[:400]}")
+    prompt_id = str(queued.get("prompt_id") or "")
+    if not prompt_id:
+        raise UpstreamError(
+            f"工作流未返回 prompt_id：{json.dumps(queued, ensure_ascii=False, default=str)[:300]}"
+        )
+    return prompt_id
 
-        deadline = time.monotonic() + max(120, timeout)
+
+async def _workflow_wait_image_url(
+    session: aiohttp.ClientSession, base: str, prompt_id: str, timeout: float
+) -> str:
+    """轮询 /api/workflow/result，返回可下载的图片地址。"""
+    deadline = time.monotonic() + max(120, timeout)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(1.5)
+        try:
+            async with session.get(
+                f"{base}/api/workflow/result",
+                params={"prompt_id": prompt_id},
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as response:
+                result_text = await response.text()
+                if response.status != 200:
+                    raise UpstreamError(f"查询工作流结果 HTTP {response.status}: {result_text[:300]}")
+                result = json.loads(result_text)
+        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError):
+            continue
+        if not result.get("success", True):
+            raise UpstreamError(f"工作流执行失败：{json.dumps(result, ensure_ascii=False, default=str)[:400]}")
+        if result.get("pending"):
+            continue
         image_url = ""
         image_ref: dict[str, Any] | None = None
-        while time.monotonic() < deadline:
-            await asyncio.sleep(1.5)
-            try:
-                async with session.get(
-                    f"{base}/api/workflow/result",
-                    params={"prompt_id": prompt_id},
-                    timeout=aiohttp.ClientTimeout(total=20),
-                ) as response:
-                    result_text = await response.text()
-                    if response.status != 200:
-                        raise UpstreamError(
-                            f"查询工作流结果 HTTP {response.status}: {result_text[:300]}"
-                        )
-                    result = json.loads(result_text)
-            except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError):
+        for item in result.get("results") or []:
+            if not isinstance(item, dict):
                 continue
-            if not result.get("success", True):
-                raise UpstreamError(
-                    f"工作流执行失败：{json.dumps(result, ensure_ascii=False, default=str)[:400]}"
-                )
-            if result.get("pending"):
-                continue
-            for item in result.get("results") or []:
-                if not isinstance(item, dict):
-                    continue
-                raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
-                url = str(item.get("url") or "").strip()
-                if item.get("type") == "image" or re.search(
-                    r"\.(png|jpe?g|webp)(\?|$)", url, re.I
-                ):
-                    image_url = url
-                    image_ref = raw
-                    break
-            if image_url or image_ref:
+            raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+            url = str(item.get("url") or "").strip()
+            if item.get("type") == "image" or re.search(r"\.(png|jpe?g|webp)(\?|$)", url, re.I):
+                image_url = url
+                image_ref = raw
                 break
-            raise UpstreamError("工作流已完成，但结果中没有图片输出（可能是视频工作流）")
-
         if not image_url and image_ref:
             params = {
                 "filename": str(image_ref.get("filename") or ""),
@@ -4003,29 +5073,385 @@ async def generate_image_workflow(
                 "type": str(image_ref.get("type") or "output"),
             }
             image_url = f"/api/comfy/view?{urlencode(params)}"
-        if not image_url:
-            raise UpstreamError(f"工作流在 {int(max(120, timeout))} 秒内未完成渲染")
+        if image_url:
+            return image_url
+        raise UpstreamError("工作流已完成，但结果中没有图片输出（可能是视频工作流）")
+    raise UpstreamError(f"工作流在 {int(max(120, timeout))} 秒内未完成渲染")
 
-        if image_url.startswith("http://") or image_url.startswith("https://"):
-            download_url = image_url
-        elif image_url.startswith("/"):
-            download_url = f"{base}{image_url}"
+
+async def _run_workflow(
+    session: aiohttp.ClientSession,
+    cfg: dict[str, Any],
+    base: str,
+    workflow_id: str,
+    input_values: dict[str, Any],
+    timeout: float,
+) -> bytes:
+    """提交 → 轮询 → 下载。生图与修图只在 input_values 上不同。"""
+    prompt_id = await _workflow_submit(session, base, workflow_id, input_values)
+    image_url = await _workflow_wait_image_url(session, base, prompt_id, timeout)
+    if image_url.startswith("http://") or image_url.startswith("https://"):
+        download_url = image_url
+    elif image_url.startswith("/"):
+        download_url = f"{base}{image_url}"
+    else:
+        download_url = f"{base}/{image_url}"
+    try:
+        async with session.get(download_url, timeout=aiohttp.ClientTimeout(total=120)) as response:
+            if response.status != 200:
+                raise UpstreamError(f"下载工作流图片 HTTP {response.status}")
+            data = await response.read()
+    except asyncio.TimeoutError as exc:
+        raise UpstreamError("下载工作流图片超时") from exc
+    except aiohttp.ClientError as exc:
+        raise UpstreamError(f"下载工作流图片失败：{type(exc).__name__}: {exc}") from exc
+    if not data:
+        raise UpstreamError("工作流返回了空图片")
+    return data
+
+
+async def generate_image_workflow(
+    cfg: dict[str, Any], prompt: str, negative: str, width: int, height: int, timeout: float
+) -> bytes:
+    """工作流 API 生图通道：/api/workflow/generate → 轮询 /api/workflow/result → 下载图片。"""
+    base = normalize_base_url(cfg.get("baseUrl", ""))
+    if not base:
+        raise UpstreamError("未填写工作流 API 服务地址")
+    workflow_id = str(cfg.get("model") or "").strip()
+    if not workflow_id:
+        raise UpstreamError("未选择生图工作流 ID（workflow_id）")
+    input_values: dict[str, Any] = {
+        "steps": max(1, min(100, int(cfg.get("steps") or 20))),
+        "prompt": prompt[:4000],
+        "negative_prompt": negative[:2000],
+        "aspect_ratio": workflow_aspect_ratio(width, height),
+        "megapixels": max(0.1, min(16.0, float(cfg.get("megapixels") or 1.0))),
+    }
+    async with aiohttp.ClientSession() as session:
+        return await _run_workflow(session, cfg, base, workflow_id, input_values, timeout)
+
+
+async def _upload_workflow_image(
+    session: aiohttp.ClientSession, base: str, image_bytes: bytes, image_mime: str
+) -> str:
+    """按 ComfyUI 约定把原图放进 input 区，返回可写进 input_values 的文件名；不可用时返回空串。"""
+    form = aiohttp.FormData()
+    form.add_field("image", image_bytes, filename="source.png", content_type=image_mime or "image/png")
+    form.add_field("type", "input")
+    form.add_field("overwrite", "true")
+    try:
+        async with session.post(
+            f"{base}/upload/image", data=form, timeout=aiohttp.ClientTimeout(total=120)
+        ) as response:
+            if response.status != 200:
+                return ""
+            text = await response.text()
+        info = json.loads(text)
+    except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError):
+        return ""
+    name = str(info.get("name") or "").strip()
+    if not name:
+        return ""
+    subfolder = str(info.get("subfolder") or "").strip()
+    return f"{subfolder}/{name}" if subfolder else name
+
+
+async def edit_image_workflow(
+    cfg: dict[str, Any],
+    prompt: str,
+    negative: str,
+    images: list[tuple[bytes, str]],
+    timeout: float,
+) -> bytes:
+    """工作流 API 修图通道：用独立的 editModel 工作流，把输入图逐张写进配置的字段。
+
+    生图与修图是两个 workflow：这里只认 editModel，没有就直接报错，
+    不拿生图工作流顶替（那会变成「照提示词重画」，不是「在原图上改」）。
+    多图按字段顺序落位：第一张进 `editImageField`（默认 image），后续依次 image2、image3…；
+    工作流只有单图输入时，多余的参考图会被上游忽略，不会破坏原行为。
+    """
+    if not images:
+        raise UpstreamError("修图请求缺少输入图")
+    base = normalize_base_url(cfg.get("baseUrl", ""))
+    if not base:
+        raise UpstreamError("未填写工作流 API 服务地址")
+    workflow_id = str(cfg.get("editModel") or "").strip()
+    if not workflow_id:
+        raise UpstreamError("工作流渠道未配置修图工作流（生图与修图是两个 workflow，需分别指定）")
+    field_name = normalize_edit_image_field(cfg.get("editImageField"))
+    mode = normalize_edit_image_mode(cfg.get("editImageMode"))
+    steps = cfg.get("editSteps") or cfg.get("steps") or 20
+    # 修图不传 aspect_ratio / megapixels：输出尺寸由输入图决定，多传反而是不认识的参数。
+    input_values: dict[str, Any] = {
+        "steps": max(1, min(100, int(steps))),
+        "prompt": prompt[:4000],
+        "negative_prompt": negative[:2000],
+    }
+
+    def field_for(index: int) -> str:
+        return field_name if index == 0 else f"{field_name}{index + 1}"
+
+    async with aiohttp.ClientSession() as session:
+        references: list[str] = []
+        if mode in ("auto", "upload"):
+            for blob, mime in images:
+                references.append(await _upload_workflow_image(session, base, blob, mime))
+                if mode == "upload" and not references[-1]:
+                    raise UpstreamError(
+                        "工作流 API 不接受图片上传（/upload/image 不可用）；把「图片传入方式」改为 base64 再试"
+                    )
+        for index, (blob, mime) in enumerate(images):
+            name = references[index] if index < len(references) else ""
+            if name:
+                input_values[field_for(index)] = name
+            else:
+                # 回退：直接把 data URL 塞进配置的图片字段，多数工作流封装都认这种写法。
+                encoded = base64.b64encode(blob).decode()
+                input_values[field_for(index)] = f"data:{mime or 'image/png'};base64,{encoded}"
+        return await _run_workflow(session, cfg, base, workflow_id, input_values, timeout)
+
+
+async def _relay_image(
+    body: dict[str, Any],
+    *,
+    prompt: str,
+    negative: str,
+    id_value: str,
+    id_header: str,
+    operation: str = "generate",
+    images: list[tuple[bytes, str]] | None = None,
+) -> web.Response:
+    """图像中转共用壳：读配置 → 按操作选模型 → 调用 → 返回 PNG 与元数据头。
+
+    operation 决定走哪个模型：generate 用 model，edit 用 editModel（公共渠道可继承）。
+    images 是输入图列表：修图传 1 张（原图）或多张（角色图 + 场景图当参考）。
+    人物设定图、场景空镜与关键帧只在提示词模板与 id 头上不同，通道、尺寸、锁完全共用。
+    """
+    if operation not in IMAGE_OPERATIONS:
+        raise web.HTTPBadRequest(text=f"未知的图像操作：{operation}")
+    raw = load_raw_config()
+    image_cfg = raw.get("image") or default_image_config()
+    channel = (
+        body.get("channel") if body.get("channel") in IMAGE_PROFILE_IDS else image_cfg.get("activeChannel", "public")
+    )
+    cfg = (image_cfg.get("channels") or {}).get(channel) or default_image_profile(channel)
+    model_id = image_model_for(cfg, channel, operation)
+    if not cfg.get("baseUrl") or not model_id:
+        if operation == "edit":
+            if channel == "workflow":
+                text = (
+                    "工作流渠道未配置修图工作流：生图与修图是两个独立 workflow，"
+                    "请在生图配置里单独指定修图工作流"
+                )
+            else:
+                text = "公共渠道未配置生图/修图模型：公共模型自带修图能力，配置生图模型即可复用"
+            raise web.HTTPBadRequest(text=text)
+        raise web.HTTPBadRequest(text="当前渠道未配置服务地址或生图模型/工作流")
+    if operation == "edit" and not images:
+        raise web.HTTPBadRequest(text="修图请求缺少原图")
+    size = str(body.get("size") or "1024x1024")
+    if operation == "edit":
+        # 修图输出尺寸由原图决定，不接受也不透传 size。
+        size = "source"
+        width, height = IMAGE_SIZES["1024x1024"]
+    else:
+        if size not in IMAGE_SIZES:
+            raise web.HTTPBadRequest(text=f"size 仅支持 {'/'.join(IMAGE_SIZES)}")
+        width, height = IMAGE_SIZES[size]
+    timeout = float(cfg.get("timeoutSec") or 600)
+    request_key = str(body.get("requestId") or "").strip()[:64]
+    if not request_key:
+        request_key = hashlib.sha256(f"{id_value}:{prompt}:{size}".encode()).hexdigest()[:24]
+    async with get_lock(f"img:{operation}:{request_key}"):
+        started = time.time()
+        edit_report: dict[str, Any] = {}
+        if channel == "workflow":
+            if operation == "edit":
+                png = await edit_image_workflow(cfg, prompt, negative, list(images or []), timeout)
+            else:
+                png = await generate_image_workflow(cfg, prompt, negative, width, height, timeout)
+        elif operation == "edit":
+            png = await edit_image_public(
+                cfg, prompt, negative, list(images or []), timeout, edit_report
+            )
         else:
-            download_url = f"{base}/{image_url}"
-        try:
-            async with session.get(
-                download_url, timeout=aiohttp.ClientTimeout(total=120)
-            ) as response:
-                if response.status != 200:
-                    raise UpstreamError(f"下载工作流图片 HTTP {response.status}")
-                data = await response.read()
-        except asyncio.TimeoutError as exc:
-            raise UpstreamError("下载工作流图片超时") from exc
-        except aiohttp.ClientError as exc:
-            raise UpstreamError(f"下载工作流图片失败：{type(exc).__name__}: {exc}") from exc
-        if not data:
-            raise UpstreamError("工作流返回了空图片")
-        return data
+            png = await generate_image_public(cfg, prompt, negative, size, timeout)
+        latency = int((time.time() - started) * 1000)
+    headers = {
+        "Cache-Control": "no-store",
+        id_header: id_value,
+        "X-Image-Channel": channel,
+        "X-Image-Operation": operation,
+        "X-Image-Model": model_id[:120],
+        "X-Image-References": str(len(images or [])),
+        "X-Image-Size": size,
+        "X-Image-Latency-Ms": str(latency),
+        "X-Image-Created-At": str(now_ms()),
+    }
+    # 多图时到底哪种字段写法被上游接受：出问题时一眼能看出来。
+    if edit_report.get("field"):
+        headers["X-Image-Edit-Field"] = str(edit_report["field"])[:80]
+        headers["X-Image-Edit-Attempts"] = str(edit_report.get("attempts") or "")[:300]
+    return web.Response(body=png, content_type="image/png", headers=headers)
+
+
+IMAGE_REVIEW_SYSTEM = """你是影视美术指导，同时负责生图质检。你会看到一张已经生成好的图，以及它的生成条件。
+只根据画面里真实可见的内容评价，不要臆测、不要补充画面外的信息。
+
+检查重点：
+1) 是否符合给定的对象要求与项目画风；
+2) 人物设定图：多视图是否齐全（正面全身/侧面全身/面部特写/服装道具细节）、同一角色跨视图是否一致、五官与手脚是否正常、是否混入其他角色；
+3) 场景空镜：是否真的没有人物/人群/剪影/手部、建筑与透视是否成立、陈设与时代感是否符合描述；
+4) 通用质量：构图、光线、清晰度、文字水印、明显畸变。
+
+只输出一个 JSON 对象，不要任何解释或 Markdown。"""
+
+IMAGE_REVIEW_USER = """对象类型：{kind}
+对象名称：{name}
+项目画风：{style}
+生成提示词（英文）：{prompt}
+负向提示词（英文）：{negative}
+补充要求：{extra}
+
+请评价上面这张图，严格按下面的 JSON 结构输出：
+{{
+  "score": 0 到 100 的整数,
+  "verdict": "一句话中文结论，不超过 20 字",
+  "positives": ["画面做对的 1-3 点，中文"],
+  "issues": [{{"severity": "high|medium|low", "detail": "中文问题描述"}}],
+  "suggestions": ["2-4 条可执行的中文修改建议"],
+  "promptAdd": "英文逗号短语，用于加强正向提示词；没有问题就给空字符串",
+  "negativeAdd": "英文逗号短语，用于追加负向词；没有问题就给空字符串"
+}}"""
+
+IMAGE_REVIEW_LIMIT_BYTES = 16 * 1024 * 1024
+
+
+def decode_image_payload(body: dict[str, Any]) -> tuple[bytes, str]:
+    """接受 data URL 或裸 base64；返回 (bytes, mime)。"""
+    raw = str(body.get("image") or "").strip()
+    if not raw:
+        raise web.HTTPBadRequest(text="缺少图片数据（image 需要 base64 或 data URL）")
+    mime = "image/png"
+    if raw.startswith("data:"):
+        header, _, payload = raw.partition(",")
+        if not payload:
+            raise web.HTTPBadRequest(text="data URL 缺少 base64 内容")
+        mime = header[5:].split(";")[0] or "image/png"
+        raw = payload
+    try:
+        blob = base64.b64decode(raw, validate=True)
+    except (ValueError, base64.binascii.Error) as exc:
+        raise web.HTTPBadRequest(text=f"图片不是合法 base64：{exc}") from exc
+    if not blob:
+        raise web.HTTPBadRequest(text="图片内容为空")
+    if len(blob) > IMAGE_REVIEW_LIMIT_BYTES:
+        raise web.HTTPBadRequest(text=f"图片过大（{len(blob) // 1024} KB），上限 {IMAGE_REVIEW_LIMIT_BYTES // 1024 // 1024} MB")
+    if not mime.startswith("image/"):
+        raise web.HTTPBadRequest(text=f"不支持的图片类型：{mime}")
+    return blob, mime
+
+
+def normalize_review(raw: dict[str, Any]) -> dict[str, Any]:
+    """把模型输出收敛成稳定结构；缺字段不报错，只给空值。"""
+    try:
+        score: int | None = max(0, min(100, int(float(raw.get("score")))))
+    except (TypeError, ValueError):
+        score = None
+    issues: list[dict[str, str]] = []
+    for item in raw.get("issues") or []:
+        if isinstance(item, dict):
+            detail = text_value(item.get("detail"), 300)
+            severity = str(item.get("severity") or "medium").lower()
+        else:
+            detail = text_value(item, 300)
+            severity = "medium"
+        if not detail:
+            continue
+        if severity not in ("high", "medium", "low"):
+            severity = "medium"
+        issues.append({"severity": severity, "detail": detail})
+    positives = [text_value(item, 200) for item in (raw.get("positives") or []) if text_value(item, 200)]
+    suggestions = [text_value(item, 300) for item in (raw.get("suggestions") or []) if text_value(item, 300)]
+    return {
+        "score": score,
+        "verdict": text_value(raw.get("verdict"), 120),
+        "positives": positives[:4],
+        "issues": issues[:8],
+        "suggestions": suggestions[:6],
+        "promptAdd": text_value(raw.get("promptAdd"), 400),
+        "negativeAdd": text_value(raw.get("negativeAdd"), 400),
+    }
+
+
+async def review_image(request: web.Request) -> web.Response:
+    """无状态图片评价：把生成结果交给当前文本模型（需支持视觉输入）打分并给修改建议。
+
+    图片只在内存里中转给上游，不落服务器磁盘。
+    """
+    body = await json_body(request)
+    blob, mime = decode_image_payload(body)
+    kind = "scene" if str(body.get("kind") or "").lower() == "scene" else "character"
+    name = text_value(body.get("name"), 80) or ("场景" if kind == "scene" else "角色")
+    prompt = text_value(body.get("prompt"), 1600)
+    negative = text_value(body.get("negativePrompt"), 600)
+    style = text_value(body.get("style"), 200) or DEFAULT_IMAGE_STYLE
+    extra = text_value(body.get("description"), 600) or (
+        "设定图要求：同一角色多视图拼合，跨视图保持同一设计。"
+        if kind == "character"
+        else "空镜要求：画面中不能出现任何人物、人群、剪影或身体局部。"
+    )
+
+    config = load_config()
+    if not config.get("baseUrl") or not config.get("model"):
+        raise web.HTTPBadRequest(text="文本模型未配置，无法评价图片")
+
+    data_url = f"data:{mime};base64,{base64.b64encode(blob).decode()}"
+    user_prompt = IMAGE_REVIEW_USER.format(
+        kind="人物设定图" if kind == "character" else "场景空镜",
+        name=name,
+        style=style,
+        prompt=prompt or "（未提供）",
+        negative=negative or "（未提供）",
+        extra=extra,
+    )
+    started = time.time()
+    try:
+        text, prompt_tokens, completion_tokens = await upstream_chat(
+            config,
+            IMAGE_REVIEW_SYSTEM,
+            user_prompt,
+            max_tokens=min(2048, int(config.get("maxOutputTokens") or 2048)),
+            temperature=0.2,
+            disable_thinking=bool(config.get("disableThinking")),
+            image_data_url=data_url,
+        )
+    except UpstreamError as exc:
+        message = str(exc)
+        hint = ""
+        if exc.status in (400, 422) and re.search(r"image|vision|multimodal|content", message, re.I):
+            hint = "（当前文本模型可能不支持图片输入，请换用带视觉能力的模型）"
+        raise web.HTTPBadGateway(text=f"评价失败：{message}{hint}") from exc
+    except asyncio.TimeoutError as exc:
+        raise web.HTTPGatewayTimeout(text="评价超时：模型响应过慢") from exc
+
+    try:
+        parsed = parse_json_object(text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise web.HTTPBadGateway(text=f"评价结果不是合法 JSON：{exc}；原始输出前 200 字：{text[:200]}") from exc
+
+    review = normalize_review(parsed)
+    return web.json_response(
+        {
+            **review,
+            "kind": kind,
+            "model": str(config.get("model") or ""),
+            "latencyMs": int((time.time() - started) * 1000),
+            "promptTokens": prompt_tokens,
+            "completionTokens": completion_tokens,
+            "createdAt": now_ms(),
+        }
+    )
 
 
 async def generate_character_image(request: web.Request) -> web.Response:
@@ -4039,48 +5465,175 @@ async def generate_character_image(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="缺少生图提示词；请先完成形象定稿分析")
     negative = str(body.get("negativePrompt") or "").strip()
     character_id = str(body.get("characterId") or "character").strip()[:64]
-    raw = load_raw_config()
-    image_cfg = raw.get("image") or default_image_config()
-    channel = (
-        body.get("channel") if body.get("channel") in IMAGE_PROFILE_IDS else image_cfg.get("activeChannel", "public")
-    )
-    cfg = (image_cfg.get("channels") or {}).get(channel) or default_image_profile(channel)
-    if channel == "workflow" and not (cfg.get("baseUrl") and cfg.get("model")):
-        raise web.HTTPBadRequest(text="工作流 API 通道未配置服务地址或工作流 ID")
-    size = str(body.get("size") or "1024x1024")
-    if size not in IMAGE_SIZES:
-        raise web.HTTPBadRequest(text=f"size 仅支持 {'/'.join(IMAGE_SIZES)}")
-    width, height = IMAGE_SIZES[size]
-    style = str(body.get("style") or "").strip()[:200] or DEFAULT_IMAGE_STYLE
-    composed_prompt = f"{REFERENCE_SHEET_PREFIX} {style}. {prompt}. {REFERENCE_SHEET_SUFFIX}"
+    composed_prompt = compose_character_prompt(prompt, str(body.get("style") or ""))
     composed_negative = f"{negative}, {REFERENCE_NEGATIVE}" if negative else REFERENCE_NEGATIVE
-    timeout = float(cfg.get("timeoutSec") or 600)
-    request_key = str(body.get("requestId") or "").strip()[:64]
-    if not request_key:
-        request_key = hashlib.sha256(f"{character_id}:{composed_prompt}:{size}".encode()).hexdigest()[:24]
-    async with get_lock(f"img:{request_key}"):
-        started = time.time()
-        if channel == "workflow":
-            png = await generate_image_workflow(
-                cfg, composed_prompt, composed_negative, width, height, timeout
-            )
-            used_model = str(cfg.get("model") or "")
-        else:
-            png = await generate_image_public(cfg, composed_prompt, composed_negative, size, timeout)
-            used_model = str(cfg.get("model") or "")
-        latency = int((time.time() - started) * 1000)
-    return web.Response(
-        body=png,
-        content_type="image/png",
-        headers={
-            "Cache-Control": "no-store",
-            "X-Image-Character-Id": character_id,
-            "X-Image-Channel": channel,
-            "X-Image-Model": used_model[:120],
-            "X-Image-Size": size,
-            "X-Image-Latency-Ms": str(latency),
-            "X-Image-Created-At": str(now_ms()),
-        },
+    return await _relay_image(
+        body,
+        prompt=composed_prompt,
+        negative=composed_negative,
+        id_value=character_id,
+        id_header="X-Image-Character-Id",
+    )
+
+
+async def generate_scene_image(request: web.Request) -> web.Response:
+    """无状态场景空镜：只做生图中转，不读项目、不落盘。
+
+    prompt 直接取 screenplay.json 里的 scene.imagePrompt——它在改编阶段已并入项目画风，
+    这里只补「空镜构图」框架，不再重复拼 style。
+    """
+    body = await json_body(request)
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        raise web.HTTPBadRequest(text="缺少场景提示词；请先重新改编以生成空镜提示词")
+    negative = str(body.get("negativePrompt") or "").strip()
+    scene_id = str(body.get("sceneId") or "scene").strip()[:64]
+    composed_prompt = compose_scene_plate_prompt(prompt)
+    return await _relay_image(
+        body,
+        prompt=composed_prompt,
+        negative=merge_negative_terms(negative, SCENE_NEGATIVE_BASE),
+        id_value=scene_id,
+        id_header="X-Image-Scene-Id",
+    )
+
+
+async def edit_image(request: web.Request) -> web.Response:
+    """无状态修图：原图 + 修改指令 → 修图通道 → 新 PNG。
+
+    与生图是两个不同的操作：生图按提示词造新图，修图必须在原图上改。
+    公共渠道复用同一个模型（images/edits）；工作流渠道使用独立的 editModel。
+    """
+    body = await json_body(request)
+    instruction = str(body.get("instruction") or "").strip()
+    if not instruction:
+        raise web.HTTPBadRequest(text="缺少修图指令；请填写要改的地方")
+    image_bytes, image_mime = decode_image_payload(body)
+    kind = "scene" if str(body.get("kind") or "").strip() == "scene" else "character"
+    default_id = "scene" if kind == "scene" else "character"
+    target_id = str(body.get("targetId") or body.get(f"{kind}Id") or default_id).strip()[:64]
+    negative = str(body.get("negativePrompt") or "").strip()
+    base_negative = SCENE_NEGATIVE_BASE if kind == "scene" else REFERENCE_NEGATIVE
+    return await _relay_image(
+        body,
+        prompt=compose_edit_prompt(instruction),
+        negative=merge_negative_terms(negative, base_negative),
+        id_value=target_id,
+        id_header="X-Image-Scene-Id" if kind == "scene" else "X-Image-Character-Id",
+        operation="edit",
+        images=[(image_bytes, image_mime)],
+    )
+
+
+async def generate_shot_keyframe(request: web.Request) -> web.Response:
+    """无状态关键帧：一个分镜 + 起幅/中段/落幅 → 一张静帧。
+
+    三种来源，优先级从高到低：
+    1) anchorImage：在上一帧上推进动作（中段/落幅），保证三帧同一个主体、同一处场景；
+    2) references：角色设定图 + 场景空镜当参考，合成这一镜的首帧（多图参考生图）；
+    3) 都没有：只按分镜提示词文生图（会跟人物/场景脱节，只适合没人物的空镜镜头）。
+    """
+    body = await json_body(request)
+    shot = body.get("shot")
+    if not isinstance(shot, dict) or not shot:
+        raise web.HTTPBadRequest(text="缺少分镜数据：关键帧必须基于一个分镜生成")
+    role = normalize_keyframe_role(body.get("role"))
+    shot_id = str(body.get("shotId") or shot.get("id") or "shot").strip()[:64]
+    style = str(body.get("style") or "").strip()
+    revision = revision_note_of(body.get("revisionNote"))
+    negative = merge_negative_terms(str(body.get("negativePrompt") or "").strip(), KEYFRAME_NEGATIVE)
+    mode = str(body.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "generate", "edit"):
+        mode = "auto"
+    anchor = body.get("anchorImage")
+    has_anchor = isinstance(anchor, str) and len(anchor.strip()) > 64
+    raw_references = body.get("references")
+    # 锚图优先时不解析参考图：那些图根本不会送进模型，解码只是白花内存。
+    references = (
+        []
+        if has_anchor or mode == "generate"
+        else normalize_keyframe_references(raw_references)
+    )
+    if mode == "edit" and not has_anchor and not references:
+        if not (isinstance(raw_references, list) and raw_references):
+            raise web.HTTPBadRequest(text="mode=edit 需要提供 anchorImage 或 references（角色图 / 场景图）")
+        raise web.HTTPBadRequest(text="references 里没有可用的图片：每项都要带 image")
+    if mode == "generate":
+        has_anchor = False
+        references = []
+
+    # 默认要求参考图：有角色的镜头没有设定图就直接拒绝，
+    # 显式传 requireReferences=false 才允许纯文字（仅用于空镜或调试）。
+    require_references = body.get("requireReferences")
+    if require_references is None:
+        require_references = True
+    gap = keyframe_reference_gap(shot, has_anchor, references, bool(require_references))
+    if gap:
+        raise web.HTTPBadRequest(text=gap)
+
+    if mode != "generate" and has_anchor:
+        # 锚图优先：中段/落幅必须从起幅推进，不能再换一批参考图重画。
+        image_bytes, image_mime = decode_image_payload({"image": anchor})
+        response = await _relay_image(
+            body,
+            prompt=compose_keyframe_edit_prompt(role, shot, revision),
+            negative=negative,
+            id_value=shot_id,
+            id_header="X-Image-Shot-Id",
+            operation="edit",
+            images=[(image_bytes, image_mime)],
+        )
+        operation, source = "edit", "anchor-edit"
+    elif references:
+        response = await _relay_image(
+            body,
+            prompt=compose_keyframe_reference_prompt(
+                role, shot, [row["role"] for row in references], style, revision
+            ),
+            negative=negative,
+            id_value=shot_id,
+            id_header="X-Image-Shot-Id",
+            operation="edit",
+            images=[(row["bytes"], row["mime"]) for row in references],
+        )
+        operation, source = "edit", "reference-compose"
+    else:
+        response = await _relay_image(
+            body,
+            prompt=compose_keyframe_prompt(role, shot, style, revision),
+            negative=negative,
+            id_value=shot_id,
+            id_header="X-Image-Shot-Id",
+        )
+        operation, source = "generate", "text-only"
+    response.headers["X-Image-Keyframe-Role"] = role
+    response.headers["X-Image-Keyframe-Operation"] = operation
+    response.headers["X-Image-Keyframe-Source"] = source
+    response.headers["X-Image-Keyframe-Ref-Roles"] = ",".join(row["role"] for row in references)
+    return response
+
+
+async def create_video_task(request: web.Request) -> web.Response:
+    """视频任务装配：分镜提示词 + 时长 + 有序参考帧 → 任务描述。
+
+    只装配、不生成：视频生成的厂商契约还没定（模型/分辨率/帧率/字段名都未确认），
+    所以 dryRun 返回装配结果，非 dryRun 明确返回 501，而不是偷偷拼一个半成品请求。
+    """
+    body = await json_body(request)
+    task, warnings = assemble_video_task(body)
+    dry_run = bool(body.get("dryRun"))
+    payload = {
+        "ok": dry_run,
+        "status": "ready" if dry_run else "contract-pending",
+        "task": task,
+        "warnings": warnings,
+    }
+    if dry_run:
+        return web.json_response(payload)
+    payload["error"] = "视频生成契约待定：先按 dryRun 校验装配结果，厂商请求格式确认后再接入"
+    return web.HTTPNotImplemented(
+        text=json.dumps(payload, ensure_ascii=False),
+        content_type="application/json",
     )
 
 
@@ -4198,6 +5751,13 @@ def create_app() -> web.Application:
     app.router.add_post("/api/drama/analysis/jobs", start_analysis_job)
     app.router.add_post("/api/drama/screenplay/jobs", start_screenplay_job)
     app.router.add_post("/api/drama/character-image", generate_character_image)
+    app.router.add_post("/api/drama/scene-image", generate_scene_image)
+    app.router.add_post("/api/drama/image-edit", edit_image)
+    app.router.add_post("/api/drama/storyboard/scene", generate_storyboard_scene)
+    app.router.add_post("/api/drama/shot-keyframe", generate_shot_keyframe)
+    app.router.add_post("/api/drama/video-task", create_video_task)
+    app.router.add_get("/api/drama/storyboard/skill", get_storyboard_skill)
+    app.router.add_post("/api/drama/image-review", review_image)
     app.router.add_get("/api/drama/jobs/{job_id}", get_job)
     app.router.add_get("/api/drama/jobs/{job_id}/result", get_job_result)
     app.router.add_post("/api/drama/jobs/{job_id}/cancel", cancel_job)

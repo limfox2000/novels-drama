@@ -11,6 +11,7 @@ import {
   Copy,
   FileText,
   Image as ImageIcon,
+  ImagePlus,
   Layers,
   Loader2,
   MessageSquare,
@@ -18,23 +19,35 @@ import {
   Quote,
   RefreshCw,
   ScrollText,
+  Sparkles,
   Square,
   XCircle,
 } from 'lucide-react';
 import { cx } from '@/components/ui/utils';
 import type {
   CastingReport,
+  GeneratedImageEdit,
+  GeneratedSceneImage,
+  ImageReview,
   ModelConfig,
   ScreenplayAct,
   ScreenplayData,
   ScreenplayJob,
   ScreenplayScene,
 } from '@/services/dramaApi';
+import { PROJECT_FOLDER_LAYOUT, saveFileToDir, type ProjectDirHandle } from '@/services/localImageStore';
+import { useSceneImage } from '@/hooks/useSceneImage';
+import { useBatchImages } from '@/hooks/useBatchImages';
+import { BatchImageBar } from '../BatchImageBar';
+import { ImageReviewCard } from '../ImageReviewCard';
+import { ImageLightbox } from '../dialogs/ImageLightbox';
+import { RegenerateReasonDialog } from '../dialogs/RegenerateReasonDialog';
 import { STEP_MAP } from '../pipeline';
 import { ActionButton, HudLabel, Panel, StageHeader, Tag } from '../ui';
 import { formatChars, formatDuration, formatNumber } from '../characterMeta';
 
 export function ScreenplayStage({
+  projectId,
   report,
   screenplay,
   screenplayJob,
@@ -44,12 +57,17 @@ export function ScreenplayStage({
   onGoSetup,
   onGoCasting,
   onNotify,
+  onRequestFolder,
+  onGenerateSceneImage,
+  onReviewSceneImage,
+  onEditSceneImage,
   onStart,
   onCancel,
   onApproveScene,
   onApproveAll,
   onRegenerateScene,
 }: {
+  projectId: string | null;
   report: CastingReport | null;
   screenplay: ScreenplayData | null;
   screenplayJob: ScreenplayJob | null;
@@ -59,11 +77,15 @@ export function ScreenplayStage({
   onGoSetup: () => void;
   onGoCasting: () => void;
   onNotify: (message: string) => void;
-  onStart: () => Promise<unknown>;
+  onRequestFolder: () => Promise<ProjectDirHandle>;
+  onGenerateSceneImage: (sceneId: string) => Promise<GeneratedSceneImage>;
+  onReviewSceneImage: (sceneId: string, blob: Blob) => Promise<ImageReview>;
+  onEditSceneImage: (sceneId: string, blob: Blob, instruction: string) => Promise<GeneratedImageEdit>;
+  onStart: (revisionNote?: string) => Promise<unknown>;
   onCancel: () => Promise<unknown>;
   onApproveScene: (sceneId: string, approved: boolean) => Promise<unknown>;
   onApproveAll: (approved: boolean) => Promise<unknown>;
-  onRegenerateScene: (sceneId: string) => Promise<unknown>;
+  onRegenerateScene: (sceneId: string, revisionNote?: string) => Promise<unknown>;
 }) {
   const step = STEP_MAP.screenplay;
   const [showAllWarnings, setShowAllWarnings] = useState(false);
@@ -78,14 +100,17 @@ export function ScreenplayStage({
   );
   const approvedTotal = scenes.filter((scene) => scene.status === 'approved').length;
 
-  const start = async () => {
+  const start = async (revisionNote?: string) => {
     try {
-      await onStart();
+      await onStart(revisionNote);
       onNotify('改编任务已启动：先规划场表，再逐场生成幕');
     } catch (error) {
       onNotify(error instanceof Error ? error.message : '无法启动改编');
     }
   };
+
+  /* 重新改编/再改一版都要先过理由对话框（理由可空）；首次「开始改编」不弹。 */
+  const [regenAll, setRegenAll] = useState(false);
 
   const cancel = async () => {
     try {
@@ -100,7 +125,7 @@ export function ScreenplayStage({
     if (!screenplay) return;
     try {
       await onApproveAll(approvedTotal < scenes.length);
-      onNotify(approvedTotal < scenes.length ? '全部场次已批准，可进入运镜阶段' : '已撤销全部批准');
+      onNotify(approvedTotal < scenes.length ? '全部场次已批准，可进入分镜阶段' : '已撤销全部批准');
     } catch (error) {
       onNotify(error instanceof Error ? error.message : '操作失败');
     }
@@ -127,14 +152,14 @@ export function ScreenplayStage({
           ) : (
             <div className="flex flex-wrap gap-2">
               {screenplay && (
-                <ActionButton variant="ghost" onClick={() => void start()} disabled={online !== true || busy === 'screenplay'}>
+                <ActionButton variant="ghost" onClick={() => setRegenAll(true)} disabled={online !== true || busy === 'screenplay'}>
                   <RefreshCw className="h-3.5 w-3.5" /> 重新改编
                 </ActionButton>
               )}
               <ActionButton
                 variant="primary"
                 icon={<Play className="h-3.5 w-3.5" />}
-                onClick={() => void start()}
+                onClick={() => (screenplay ? setRegenAll(true) : void start())}
                 disabled={online !== true || busy === 'screenplay' || !config?.configured}
               >
                 {busy === 'screenplay' ? '启动中…' : screenplay ? '再改一版' : '开始改编'}
@@ -192,6 +217,7 @@ export function ScreenplayStage({
 
       {screenplay && (
         <ScreenplayBoard
+          projectId={projectId}
           screenplay={screenplay}
           jobRunning={running}
           activeSceneBusy={(sceneId) =>
@@ -201,16 +227,33 @@ export function ScreenplayStage({
           showAllWarnings={showAllWarnings}
           onToggleWarnings={() => setShowAllWarnings((value) => !value)}
           onApproveAll={() => void approveAll()}
+          onRequestFolder={onRequestFolder}
+          onGenerateSceneImage={onGenerateSceneImage}
+          onReviewSceneImage={onReviewSceneImage}
+          onEditSceneImage={onEditSceneImage}
+          onNotify={onNotify}
           onApproveScene={(sceneId, approved) =>
             onApproveScene(sceneId, approved)
               .then(() => onNotify(approved ? '本场已批准' : '已撤销本场批准'))
               .catch((error) => onNotify(error instanceof Error ? error.message : '操作失败'))
           }
-          onRegenerateScene={(sceneId) =>
-            onRegenerateScene(sceneId)
+          onRegenerateScene={(sceneId, revisionNote) =>
+            onRegenerateScene(sceneId, revisionNote)
               .then(() => onNotify('已开始重写本场，进度实时回传'))
               .catch((error) => onNotify(error instanceof Error ? error.message : '重写失败'))
           }
+        />
+      )}
+
+      {regenAll && (
+        <RegenerateReasonDialog
+          title="重新改编全剧"
+          description="按当前人物档案与项目设定重新规划场表并逐场重写；全部场次会被覆盖，批准状态清零。"
+          onConfirm={(reason) => {
+            setRegenAll(false);
+            void start(reason);
+          }}
+          onClose={() => setRegenAll(false)}
         />
       )}
     </div>
@@ -243,7 +286,7 @@ function LaunchPanel({
             <p className="mt-2 max-w-[560px] text-[11.5px] leading-6 text-bone-400">
               剧本以「场」为大划分：一场 = 同一地点、连续时间的剧情；
               一场之内分为多「幕」，每幕是一个可拍摄的单元（约 5–20 秒），
-              后续运镜与视频生成都会以幕为单位拆解。
+              后续分镜与视频生成都会以幕为单位拆解，每镜不超过 15 秒。
             </p>
           </div>
           <div className="hidden h-16 w-16 shrink-0 items-center justify-center rounded-full border border-ember-400/20 bg-ember-400/[0.045] text-ember-400/70 sm:flex">
@@ -267,8 +310,8 @@ function LaunchPanel({
           <PlanRow
             icon={<CheckCircle2 className="h-3 w-3" />}
             label="第三步 · 逐场批准"
-            value="批准后运镜阶段解锁"
-            detail="不满意的单场可单独重写；全剧批准后才进入运镜。"
+            value="批准后分镜阶段解锁"
+            detail="不满意的单场可单独重写；全剧批准后才进入分镜。"
           />
         </div>
 
@@ -561,23 +604,35 @@ function JobTerminalBanner({ job, onRetry }: { job: ScreenplayJob; onRetry: () =
 /* ───────────────────────── 剧本纸 ───────────────────────── */
 
 function ScreenplayBoard({
+  projectId,
   screenplay,
   jobRunning,
   activeSceneBusy,
   showAllWarnings,
   onToggleWarnings,
   onApproveAll,
+  onRequestFolder,
+  onGenerateSceneImage,
+  onReviewSceneImage,
+  onEditSceneImage,
+  onNotify,
   onApproveScene,
   onRegenerateScene,
 }: {
+  projectId: string | null;
   screenplay: ScreenplayData;
   jobRunning: boolean;
   activeSceneBusy: (sceneId: string) => boolean;
   showAllWarnings: boolean;
   onToggleWarnings: () => void;
   onApproveAll: () => void;
+  onRequestFolder: () => Promise<ProjectDirHandle>;
+  onGenerateSceneImage: (sceneId: string) => Promise<GeneratedSceneImage>;
+  onReviewSceneImage: (sceneId: string, blob: Blob) => Promise<ImageReview>;
+  onEditSceneImage: (sceneId: string, blob: Blob, instruction: string) => Promise<GeneratedImageEdit>;
+  onNotify: (message: string) => void;
   onApproveScene: (sceneId: string, approved: boolean) => void;
-  onRegenerateScene: (sceneId: string) => void;
+  onRegenerateScene: (sceneId: string, revisionNote?: string) => void;
 }) {
   const scenes = screenplay.scenes;
   const approvedTotal = scenes.filter((scene) => scene.status === 'approved').length;
@@ -585,6 +640,50 @@ function ScreenplayBoard({
   const warnings = screenplay.warnings ?? [];
   const shownWarnings = showAllWarnings ? warnings : warnings.slice(0, 4);
   const stats = screenplay.stats;
+  // 重写本场先过理由对话框（理由可空），确认后才真正启动任务。
+  const [regenScene, setRegenScene] = useState<ScreenplayScene | null>(null);
+
+  // 批量生图：只补本地缺失的场景图；完成后递增 imageRefresh 让缩略图重新读盘。
+  const [imageRefresh, setImageRefresh] = useState(0);
+  const batch = useBatchImages({
+    onRequestFolder,
+    generateImage: (sceneId) => onGenerateSceneImage(sceneId),
+    segmentsFor: (sceneId) => PROJECT_FOLDER_LAYOUT.sceneImage(sceneId),
+  });
+  const generatableScenes = scenes.filter((scene) => scene.imagePrompt?.trim());
+
+  const runBatch = async () => {
+    if (!generatableScenes.length) {
+      onNotify('没有可生成的场景图：场次缺少空镜提示词');
+      return;
+    }
+    const targets = generatableScenes.map((scene) => ({
+      id: scene.id,
+      label: `第 ${scene.index} 场《${scene.title}》`,
+    }));
+    try {
+      let result = await batch.start(targets);
+      if (result.done === 0 && result.skipped === targets.length) {
+        // 全部已存在：默认不重复计费，明确询问后才整批重画。
+        if (
+          !window.confirm(
+            `全部 ${targets.length} 张场景图都已生成。是否全部重新生成？会覆盖本地文件并产生新的生图费用。`,
+          )
+        ) {
+          return;
+        }
+        result = await batch.start(targets, { skipExisting: false });
+      }
+      if (result.done > 0) setImageRefresh((value) => value + 1);
+      onNotify(
+        `场景图批量生成${result.cancelled ? '已中止' : '完成'}：新增 ${result.done} · 跳过 ${result.skipped}${
+          result.failed ? ` · 失败 ${result.failed}` : ''
+        }`,
+      );
+    } catch (error) {
+      onNotify(error instanceof Error ? error.message : '批量生成场景图失败');
+    }
+  };
 
   // 每场一个标签页：只渲染当前场，避免整本剧本堆成一页。
   const [activeSceneId, setActiveSceneId] = useState<string | null>(scenes[0]?.id ?? null);
@@ -644,11 +743,30 @@ function ScreenplayBoard({
             <Tag tone={approvedTotal === scenes.length ? 'jade' : 'muted'}>
               {approvedTotal}/{scenes.length} 批准
             </Tag>
+            <ActionButton
+              variant="ghost"
+              onClick={() => void runBatch()}
+              disabled={batch.state.running || generatableScenes.length === 0}
+            >
+              {batch.state.running ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <ImagePlus className="h-3 w-3" strokeWidth={1.5} />
+              )}
+              批量生成场景图
+            </ActionButton>
             <ActionButton variant={allApproved ? 'ghost' : 'primary'} onClick={onApproveAll} disabled={jobRunning}>
               {allApproved ? '撤销全部批准' : '全剧批准'}
             </ActionButton>
           </div>
         </div>
+
+        <BatchImageBar
+          state={batch.state}
+          noun="场景图"
+          onCancel={batch.cancel}
+          onDismiss={batch.reset}
+        />
 
         {warnings.length > 0 && (
           <div className="mt-3 border-t border-bone-100/[0.06] pt-3">
@@ -770,10 +888,17 @@ function ScreenplayBoard({
           {activeScene ? (
             <SceneCard
               scene={activeScene}
+              projectId={projectId}
+              refreshToken={imageRefresh}
               busy={activeSceneBusy(activeScene.id)}
               jobRunning={jobRunning}
               onApprove={(approved) => onApproveScene(activeScene.id, approved)}
-              onRegenerate={() => onRegenerateScene(activeScene.id)}
+              onRegenerate={() => setRegenScene(activeScene)}
+              onRequestFolder={onRequestFolder}
+              onGenerateSceneImage={onGenerateSceneImage}
+              onReviewSceneImage={onReviewSceneImage}
+              onEditSceneImage={onEditSceneImage}
+              onNotify={onNotify}
             />
           ) : (
             <Panel className="px-6 py-16 text-center text-[11px] text-bone-500">
@@ -782,22 +907,51 @@ function ScreenplayBoard({
           )}
         </div>
       </div>
+      {regenScene && (
+        <RegenerateReasonDialog
+          title={`重写本场 · 第 ${regenScene.index} 场《${regenScene.title}》`}
+          description="只重写这一场：其他场的批准状态保持不变。"
+          onConfirm={(reason) => {
+            setRegenScene(null);
+            onRegenerateScene(regenScene.id, reason);
+          }}
+          onClose={() => setRegenScene(null)}
+        />
+      )}
     </div>
   );
 }
 
 function SceneCard({
   scene,
+  projectId,
+  refreshToken,
   busy,
   jobRunning,
   onApprove,
   onRegenerate,
+  onRequestFolder,
+  onGenerateSceneImage,
+  onReviewSceneImage,
+  onEditSceneImage,
+  onNotify,
 }: {
   scene: ScreenplayScene;
+  projectId: string | null;
+  /** 批量生图后递增，让缩略图重新读取本地文件 */
+  refreshToken: number;
   busy: boolean;
   jobRunning: boolean;
   onApprove: (approved: boolean) => void;
   onRegenerate: () => void;
+  onRequestFolder: () => Promise<ProjectDirHandle>;
+  onGenerateSceneImage: (
+    sceneId: string,
+    patch?: { promptAdd?: string; negativeAdd?: string },
+  ) => Promise<GeneratedSceneImage>;
+  onReviewSceneImage: (sceneId: string, blob: Blob) => Promise<ImageReview>;
+  onEditSceneImage: (sceneId: string, blob: Blob, instruction: string) => Promise<GeneratedImageEdit>;
+  onNotify: (message: string) => void;
 }) {
   const approved = scene.status === 'approved';
   return (
@@ -829,7 +983,16 @@ function SceneCard({
               ))}
             </div>
           )}
-          <SceneSetting scene={scene} />
+          <SceneSetting
+            scene={scene}
+            projectId={projectId}
+            refreshToken={refreshToken}
+            onRequestFolder={onRequestFolder}
+            onGenerateSceneImage={onGenerateSceneImage}
+            onReviewSceneImage={onReviewSceneImage}
+            onEditSceneImage={onEditSceneImage}
+            onNotify={onNotify}
+          />
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span className="hidden font-mono text-[8px] text-bone-500/70 sm:inline">
@@ -874,11 +1037,41 @@ function SceneCard({
   );
 }
 
-function SceneSetting({ scene }: { scene: ScreenplayScene }) {
+function SceneSetting({
+  scene,
+  projectId,
+  refreshToken,
+  onRequestFolder,
+  onGenerateSceneImage,
+  onReviewSceneImage,
+  onEditSceneImage,
+  onNotify,
+}: {
+  scene: ScreenplayScene;
+  projectId: string | null;
+  refreshToken: number;
+  onRequestFolder: () => Promise<ProjectDirHandle>;
+  onGenerateSceneImage: (
+    sceneId: string,
+    patch?: { promptAdd?: string; negativeAdd?: string },
+  ) => Promise<GeneratedSceneImage>;
+  onReviewSceneImage: (sceneId: string, blob: Blob) => Promise<ImageReview>;
+  onEditSceneImage: (sceneId: string, blob: Blob, instruction: string) => Promise<GeneratedImageEdit>;
+  onNotify: (message: string) => void;
+}) {
   const [open, setOpen] = useState(false);
   const [copyState, setCopyState] = useState<'idle' | 'done' | 'error'>('idle');
+  const [generating, setGenerating] = useState(false);
+  const [genError, setGenError] = useState<string | null>(null);
+  const [localVersion, setLocalVersion] = useState(0);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [review, setReview] = useState<ImageReview | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
   const description = scene.description ?? '';
   const prompt = scene.imagePrompt ?? '';
+  const imageUrl = useSceneImage(projectId ?? undefined, scene.id, refreshToken + localVersion);
 
   if (!description && !prompt) {
     return (
@@ -898,6 +1091,82 @@ function SceneSetting({ scene }: { scene: ScreenplayScene }) {
     window.setTimeout(() => setCopyState('idle'), 1600);
   };
 
+  const generateImage = async (patch?: { promptAdd?: string; negativeAdd?: string }) => {
+    if (generating || !prompt || !projectId) return;
+    setGenerating(true);
+    setGenError(null);
+    try {
+      // 文件夹权限必须在点击手势内申请；失败时明确报错，不静默转下载。
+      const dir = await onRequestFolder();
+      const result = await onGenerateSceneImage(scene.id, patch);
+      await saveFileToDir(dir, PROJECT_FOLDER_LAYOUT.sceneImage(scene.id), result.blob);
+      // 新图与旧评价不再对应，直接丢弃。
+      setReview(null);
+      setReviewError(null);
+      setLocalVersion((value) => value + 1);
+      onNotify(
+        `场景图已保存到本地 ${dir.name}/images/scenes/${scene.id}.png（${Math.round(
+          result.latencyMs / 1000,
+        )} 秒）`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setGenError(message);
+      onNotify('场景图生成失败');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  /** 把当前场景图交给 Agent 评价；图片直接从本地 blob URL 取。 */
+  const reviewImage = async () => {
+    if (!imageUrl || reviewing) return;
+    setReviewing(true);
+    setReviewError(null);
+    try {
+      const blob = await (await fetch(imageUrl)).blob();
+      const result = await onReviewSceneImage(scene.id, blob);
+      setReview(result);
+      onNotify(
+        result.score === null
+          ? 'Agent 已完成评价'
+          : `Agent 评价完成：${result.score} 分 · ${result.verdict || '已给出建议'}`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setReviewError(message);
+      onNotify('Agent 评价失败');
+    } finally {
+      setReviewing(false);
+    }
+  };
+
+  /** 修图：拿当前图 + 建议当指令，走修图渠道（公共 edits / 工作流 editModel）。 */
+  const editCurrentImage = async (instruction: string) => {
+    if (!imageUrl || editing || !projectId) return;
+    setEditing(true);
+    setGenError(null);
+    try {
+      const dir = await onRequestFolder();
+      const blob = await (await fetch(imageUrl)).blob();
+      const result = await onEditSceneImage(scene.id, blob, instruction);
+      await saveFileToDir(dir, PROJECT_FOLDER_LAYOUT.sceneImage(scene.id), result.blob);
+      // 改完的图与旧评价不再对应，直接丢弃。
+      setReview(null);
+      setReviewError(null);
+      setLocalVersion((value) => value + 1);
+      onNotify(
+        `场景图已按建议修好 · ${result.channel || '未知渠道'} · ${Math.round(result.latencyMs / 1000)} 秒`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setGenError(message);
+      onNotify('场景图修图失败');
+    } finally {
+      setEditing(false);
+    }
+  };
+
   return (
     <div className="mt-2.5 max-w-[720px]">
       {description && (
@@ -905,6 +1174,102 @@ function SceneSetting({ scene }: { scene: ScreenplayScene }) {
           <div className="font-mono text-[8px] tracking-[0.16em] text-bone-500">SCENE DESCRIPTION · 场景描述</div>
           <p className="mt-1 font-reading text-[11.5px] leading-5 text-bone-300">{description}</p>
         </div>
+      )}
+
+      <div className="mt-2.5 flex items-start gap-3">
+        <div className="relative h-[84px] w-[122px] shrink-0 overflow-hidden rounded-[6px] border border-bone-100/12 bg-ink-950/40">
+          {imageUrl ? (
+            <button
+              type="button"
+              onClick={() => setLightboxOpen(true)}
+              title="点击查看原图"
+              className="wb-focus group h-full w-full cursor-zoom-in"
+            >
+              <img src={imageUrl} alt={`第 ${scene.index} 场场景图`} className="h-full w-full object-cover" />
+              <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-ink-950/70 py-0.5 text-center font-mono text-[7.5px] tracking-[0.1em] text-bone-100 opacity-0 transition-opacity group-hover:opacity-100">
+                查看原图
+              </span>
+            </button>
+          ) : (
+            <div className="flex h-full w-full items-center justify-center">
+              <ImageIcon className="h-4 w-4 text-bone-500/35" strokeWidth={1.5} />
+            </div>
+          )}
+          {(generating || editing) && (
+            <div className="absolute inset-0 flex items-center justify-center bg-ink-950/70">
+              <Loader2 className="h-4 w-4 animate-spin text-ember-300" />
+            </div>
+          )}
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-[8px] tracking-[0.16em] text-bone-500">SCENE PLATE · 场景图</span>
+            {imageUrl && !generating && <span className="font-mono text-[8px] text-jade-300/70">已生成</span>}
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void generateImage()}
+              disabled={generating || !prompt || !projectId}
+              title={
+                !prompt
+                  ? '该场次没有空镜提示词，请先重写本场'
+                  : !projectId
+                    ? '请先打开本地项目'
+                    : '用本场空镜提示词生成场景基准图，保存到本地 images/scenes/'
+              }
+              className="wb-focus inline-flex h-7 items-center gap-1.5 rounded-[5px] border border-ember-400/35 bg-ember-400/[0.07] px-2.5 text-[10.5px] text-ember-200 transition-colors hover:border-ember-400/60 hover:text-ember-100 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {generating ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <ImagePlus className="h-3 w-3" strokeWidth={1.5} />
+              )}
+              {generating ? '生成中…' : imageUrl ? '重新生成场景图' : '生成场景图'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void reviewImage()}
+              disabled={!imageUrl || reviewing || generating}
+              title={
+                imageUrl
+                  ? '把当前场景图交给 Agent 评价，并给出可直接并入提示词的修改建议'
+                  : '先生成场景图才能评价'
+              }
+              className="wb-focus inline-flex h-7 items-center gap-1.5 rounded-[5px] border border-bone-100/15 px-2.5 text-[10.5px] text-bone-200 transition-colors hover:border-bone-100/30 hover:text-bone-50 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {reviewing ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Sparkles className="h-3 w-3" strokeWidth={1.5} />
+              )}
+              {reviewing ? '评价中…' : 'Agent 评价'}
+            </button>
+            {!prompt && (
+              <span className="text-[9.5px] text-bone-500/70">该场次还没有空镜提示词</span>
+            )}
+          </div>
+          {genError && <p className="mt-1.5 text-[9.5px] leading-4 text-rust-300/90">{genError}</p>}
+          {imageUrl && !generating && (
+            <p className="mt-1.5 font-mono text-[8.5px] text-bone-500/60">images/scenes/{scene.id}.png</p>
+          )}
+          {reviewError && (
+            <p className="mt-1.5 break-words text-[9.5px] leading-4 text-rust-300/90">评价失败：{reviewError}</p>
+          )}
+        </div>
+      </div>
+
+      {review && (
+        <ImageReviewCard
+          review={review}
+          compact
+          onApply={() => void generateImage({ promptAdd: review.promptAdd, negativeAdd: review.negativeAdd })}
+          applyBusy={generating}
+          onApplyEdit={(instruction) => void editCurrentImage(instruction)}
+          editBusy={editing}
+          onDismiss={() => setReview(null)}
+        />
       )}
 
       {prompt && (
@@ -941,6 +1306,16 @@ function SceneSetting({ scene }: { scene: ScreenplayScene }) {
             </div>
           )}
         </div>
+      )}
+
+      {lightboxOpen && imageUrl && (
+        <ImageLightbox
+          src={imageUrl}
+          title={`第 ${scene.index} 场《${scene.title}》· 场景图原图`}
+          subtitle={`images/scenes/${scene.id}.png`}
+          meta={[scene.slug, '空镜基准图：不含人物，供后续分镜与人物叠加']}
+          onClose={() => setLightboxOpen(false)}
+        />
       )}
     </div>
   );

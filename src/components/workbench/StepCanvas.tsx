@@ -5,17 +5,17 @@ import type { StepId } from './pipeline';
 import { SetupStage } from './steps/SetupStage';
 import { CastingStage } from './steps/CastingStage';
 import { ScreenplayStage } from './steps/ScreenplayStage';
-import { CameraStage } from './steps/CameraStage';
-import { VideosStage } from './steps/VideosStage';
+import { StoryboardStage } from './steps/StoryboardStage';
+import { ShootStage } from './steps/ShootStage';
 import { AssembleStage } from './steps/AssembleStage';
 import { STEP_MAP } from './pipeline';
 
 const DEPENDENCY: Partial<Record<StepId, { label: string; step: StepId }>> = {
   casting: { label: '项目设定', step: 'setup' },
   screenplay: { label: '角色', step: 'casting' },
-  camera: { label: '逐幕剧本', step: 'screenplay' },
-  videos: { label: '镜头表', step: 'camera' },
-  assemble: { label: '已选视频 Take', step: 'videos' },
+  storyboard: { label: '逐幕剧本', step: 'screenplay' },
+  shoot: { label: '分镜表', step: 'storyboard' },
+  assemble: { label: '已拍摄片段', step: 'shoot' },
 };
 
 export function StepCanvas({
@@ -26,6 +26,7 @@ export function StepCanvas({
   onOpenImport,
   onOpenCharacter,
   imageVersion,
+  onImagesGenerated,
 }: {
   step: StepId;
   server: DramaServer;
@@ -34,6 +35,8 @@ export function StepCanvas({
   onOpenImport: () => void;
   onOpenCharacter: (character: CastingCharacter) => void;
   imageVersion: number;
+  /** 批量生图完成后递增图片版本，触发各卡片重新读取本地文件 */
+  onImagesGenerated: () => void;
 }) {
   const dependency = DEPENDENCY[step];
   const dependencyReady =
@@ -63,12 +66,12 @@ export function StepCanvas({
           </div>
         )}
 
-        {!showDependency && step !== 'setup' && step !== 'casting' && (
+        {!showDependency && step === 'assemble' && (
           <div className="mb-5 flex flex-wrap items-center gap-2.5 rounded-[6px] border border-bone-100/[0.09] bg-white/[0.02] px-3 py-2">
             <span className="h-1 w-1 rounded-full bg-bone-500" />
             <span className="font-mono text-[7.5px] tracking-[0.18em] text-bone-500">NOT WIRED YET</span>
             <span className="text-[10px] text-bone-500">
-              「{STEP_MAP[step].label}」阶段尚未接入；当前只开放项目设定与角色生成。
+              「{STEP_MAP[step].label}」阶段尚未接入；分镜与拍摄已可用，成片合成为后续步骤。
             </span>
           </div>
         )}
@@ -99,10 +102,15 @@ export function StepCanvas({
             report={server.report}
             onGoSetup={() => onSelect('setup')}
             onOpenCharacter={onOpenCharacter}
+            onRequestFolder={server.ensureCurrentFolder}
+            onGenerateCharacterImage={server.generateCharacterImage}
+            onImagesGenerated={onImagesGenerated}
+            onNotify={onNotify}
           />
         )}
         {step === 'screenplay' && (
           <ScreenplayStage
+            projectId={server.project?.id ?? null}
             report={server.report}
             screenplay={server.screenplay}
             screenplayJob={server.screenplayJob}
@@ -112,15 +120,52 @@ export function StepCanvas({
             onGoSetup={() => onSelect('setup')}
             onGoCasting={() => onSelect('casting')}
             onNotify={onNotify}
-            onStart={server.startScreenplay}
+            onRequestFolder={server.ensureCurrentFolder}
+            onGenerateSceneImage={server.generateSceneImage}
+            onReviewSceneImage={server.reviewSceneImage}
+            onEditSceneImage={server.editSceneImage}
+            onStart={(revisionNote) => server.startScreenplay(undefined, revisionNote)}
             onCancel={server.cancelScreenplay}
             onApproveScene={server.approveScreenplayScene}
             onApproveAll={server.approveScreenplayAll}
             onRegenerateScene={server.regenerateScreenplayScene}
           />
         )}
-        {step === 'camera' && <CameraStage onNotify={onNotify} />}
-        {step === 'videos' && <VideosStage onNotify={onNotify} />}
+        {step === 'storyboard' && (
+          <StoryboardStage
+            projectId={server.project?.id ?? null}
+            screenplay={server.screenplay}
+            report={server.report}
+            overallSetting={server.project?.overallSetting ?? ''}
+            onGenerateScene={server.generateStoryboardScene}
+            onSave={server.saveStoryboard}
+            onRead={server.readStoryboard}
+            onSkill={server.storyboardSkill}
+            onGenerateKeyframe={server.generateKeyframe}
+            onSaveKeyframe={server.saveKeyframe}
+            onReadKeyframe={server.readKeyframe}
+            onListKeyframeRoles={server.keyframeRoles}
+            onReadKeyframeReferences={server.keyframeReferences}
+            onKeyframeReferenceStatus={server.keyframeReferenceStatus}
+            onRequestFolder={server.ensureCurrentFolder}
+            onGoScreenplay={() => onSelect('screenplay')}
+            onNotify={onNotify}
+          />
+        )}
+        {step === 'shoot' && (
+          <ShootStage
+            projectId={server.project?.id ?? null}
+            screenplay={server.screenplay}
+            onReadStoryboard={server.readStoryboard}
+            onAssemble={server.assembleShotVideoTask}
+            onReadKeyframe={server.readKeyframe}
+            onSaveShoot={server.saveShoot}
+            onReadShoot={server.readShoot}
+            onRequestFolder={server.ensureCurrentFolder}
+            onGoStoryboard={() => onSelect('storyboard')}
+            onNotify={onNotify}
+          />
+        )}
         {step === 'assemble' && <AssembleStage onNotify={onNotify} />}
       </div>
     </div>

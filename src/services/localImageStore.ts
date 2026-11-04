@@ -151,8 +151,18 @@ export const PROJECT_FOLDER_LAYOUT = {
   report: (): string[] => ['analysis', 'report.json'],
   screenplayDir: (): string[] => ['screenplay'],
   screenplay: (): string[] => ['screenplay', 'screenplay.json'],
+  storyboardDir: (): string[] => ['storyboard'],
+  storyboard: (): string[] => ['storyboard', 'storyboard.json'],
+  /** 关键帧：一镜 1–3 帧，文件名带镜头与角色，便于人工在资源管理器里认。 */
+  keyframeFramesDir: (): string[] => ['storyboard', 'frames'],
+  keyframe: (shotId: string, role: string): string[] => ['storyboard', 'frames', `${shotId}-${role}.png`],
+  shootDir: (): string[] => ['shoot'],
+  /** 逐镜拍摄记录：视频契约定下来之后，这里再加视频文件路径。 */
+  shoot: (): string[] => ['shoot', 'takes.json'],
   imagesDir: (): string[] => ['images'],
   characterImage: (characterId: string): string[] => ['images', `${characterId}.png`],
+  /** 场景空镜与人物图分开存放，避免 scene-001 与人物 id 撞名。 */
+  sceneImage: (sceneId: string): string[] => ['images', 'scenes', `${sceneId}.png`],
 };
 
 async function getDirHandle(root: ProjectDirHandle, segments: string[], create: boolean) {

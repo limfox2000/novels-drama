@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
-  Aperture,
+  PanelsTopLeft,
   BookOpen,
+  Clapperboard,
   Command,
   CornerDownLeft,
   Film,
@@ -15,7 +16,6 @@ import {
   Square,
   Upload,
   Users,
-  Video,
   X,
   type LucideIcon,
 } from 'lucide-react';
@@ -37,8 +37,8 @@ const STEP_ICONS: Record<StepId, LucideIcon> = {
   setup: BookOpen,
   casting: Users,
   screenplay: ScrollText,
-  camera: Aperture,
-  videos: Video,
+  storyboard: PanelsTopLeft,
+  shoot: Clapperboard,
   assemble: Film,
 };
 

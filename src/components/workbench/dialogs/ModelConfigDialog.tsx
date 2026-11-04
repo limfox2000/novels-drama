@@ -913,7 +913,7 @@ const IMAGE_CHANNEL_META: Record<
   workflow: {
     label: '工作流 API',
     en: 'WORKFLOW API',
-    detail: 'ComfyUI 控制面板 /api/workflow · 地址 + workflow_id（私有生图统一走这里）',
+    detail: 'ComfyUI 控制面板 /api/workflow · 生图与修图是两个 workflow，需分别指定',
     icon: Workflow,
   },
 };
@@ -922,8 +922,12 @@ type ImageFormState = {
   baseUrl: string;
   apiKey: string;
   model: string;
+  editModel: string;
   steps: string;
+  editSteps: string;
   megapixels: string;
+  editImageField: string;
+  editImageMode: string;
 };
 
 type ImageProbeState = {
@@ -938,6 +942,12 @@ const EMPTY_IMAGE_PROBE: ImageProbeState = {
   probedBaseUrl: '',
 };
 
+const IMAGE_MODE_OPTIONS = [
+  { value: 'auto', label: '自动（先上传，失败回退 base64）' },
+  { value: 'upload', label: '上传到 /upload/image 再传文件名' },
+  { value: 'base64', label: '直接传 base64 data URL' },
+];
+
 function imageInitialForm(config: ImageChannelConfig | undefined, channel: ImageChannel): ImageFormState {
   const source = config ?? {
     baseUrl: '',
@@ -945,16 +955,22 @@ function imageInitialForm(config: ImageChannelConfig | undefined, channel: Image
     keySet: false,
     configured: false,
     model: '',
+    editModel: '',
     timeoutSec: 600,
     steps: 20,
+    editSteps: 20,
     megapixels: 1,
   };
   return {
     baseUrl: source.baseUrl,
     apiKey: '',
     model: source.model,
+    editModel: source.editModel ?? '',
     steps: String(source.steps ?? 20),
+    editSteps: String(source.editSteps ?? 20),
     megapixels: String(source.megapixels ?? 1),
+    editImageField: source.editImageField ?? '',
+    editImageMode: source.editImageMode ?? 'auto',
   };
 }
 
@@ -1073,16 +1089,26 @@ function ImageConfigPanel({
         channel,
         baseUrl: form.baseUrl.trim(),
         model: form.model.trim(),
+        // 公共渠道留空 = 复用生图模型；工作流渠道留空 = 该渠道不支持修图。
+        editModel: form.editModel.trim(),
       };
       if (channel === 'public') {
         if (keyDirty && form.apiKey.trim()) patch.apiKey = form.apiKey.trim();
         if (clearKey && !form.apiKey.trim()) patch.clearApiKey = true;
+        // 留空就写空串：服务端据此走「自动试探」。
+        patch.editImageField = form.editImageField.trim();
       }
       if (channel === 'workflow') {
         const steps = Number(form.steps);
+        const editSteps = Number(form.editSteps);
         const megapixels = Number(form.megapixels);
         if (!Number.isFinite(steps) || steps < 1 || steps > 100) {
-          setMessage({ tone: 'error', text: '采样步数需在 1–100 之间' });
+          setMessage({ tone: 'error', text: '生图采样步数需在 1–100 之间' });
+          setBusy(null);
+          return;
+        }
+        if (!Number.isFinite(editSteps) || editSteps < 1 || editSteps > 100) {
+          setMessage({ tone: 'error', text: '修图采样步数需在 1–100 之间' });
           setBusy(null);
           return;
         }
@@ -1092,13 +1118,23 @@ function ImageConfigPanel({
           return;
         }
         patch.steps = Math.round(steps);
+        patch.editSteps = Math.round(editSteps);
         patch.megapixels = megapixels;
+        patch.editImageField = form.editImageField.trim() || 'image';
+        patch.editImageMode =
+          form.editImageMode === 'upload' || form.editImageMode === 'base64'
+            ? form.editImageMode
+            : 'auto';
       }
       await onSave(patch);
       onNotify(
         channel === 'public'
-          ? `公共生图 API 已保存 · ${form.model.trim()}`
-          : `工作流 API 已保存 · ${form.model.trim()}`,
+          ? `公共生图 API 已保存 · 生图 ${form.model.trim()}${
+              form.editModel.trim() ? ` / 修图 ${form.editModel.trim()}` : '（修图复用同一模型）'
+            }`
+          : `工作流 API 已保存 · 生图 ${form.model.trim()}${
+              form.editModel.trim() ? ` / 修图 ${form.editModel.trim()}` : ' · 未配置修图'
+            }`,
       );
       onClose();
     } catch (error) {
@@ -1144,11 +1180,24 @@ function ImageConfigPanel({
                 {meta.label}
               </span>
               <span
-                className={cx(
-                  'h-1 w-1 rounded-full',
-                  channelSaved?.configured ? 'bg-jade-400' : 'bg-bone-500/50',
-                )}
-              />
+                className="flex items-center gap-1"
+                title={`生图 ${channelSaved?.capabilities?.generate ? '可用' : '未配置'} · 修图 ${
+                  channelSaved?.capabilities?.edit ? '可用' : '未配置'
+                }`}
+              >
+                <span
+                  className={cx(
+                    'h-1 w-1 rounded-full',
+                    channelSaved?.capabilities?.generate ? 'bg-jade-400' : 'bg-bone-500/40',
+                  )}
+                />
+                <span
+                  className={cx(
+                    'h-1 w-1 rounded-full',
+                    channelSaved?.capabilities?.edit ? 'bg-ember-400' : 'bg-bone-500/40',
+                  )}
+                />
+              </span>
               {live && (
                 <span className="rounded border border-jade-400/25 px-1 font-mono text-[6.5px] tracking-[0.08em] text-jade-300">
                   LIVE
@@ -1160,6 +1209,27 @@ function ImageConfigPanel({
         <span className="ml-auto hidden text-[9px] text-bone-500 lg:block">
           两套渠道独立保存；保存当前渠道即切换生图路由
         </span>
+      </div>
+
+      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[8.5px] text-bone-500">
+        <span className="flex items-center gap-1">
+          <span
+            className={cx('h-1 w-1 rounded-full', saved?.capabilities?.generate ? 'bg-jade-400' : 'bg-bone-500/40')}
+          />
+          生图 {saved?.model || '未配置'}
+        </span>
+        <span className="flex items-center gap-1">
+          <span
+            className={cx('h-1 w-1 rounded-full', saved?.capabilities?.edit ? 'bg-ember-400' : 'bg-bone-500/40')}
+          />
+          修图 {saved?.resolvedEditModel || '未配置'}
+        </span>
+        {channel === 'public' && saved?.editModelInherited && (
+          <span className="text-bone-500/70">修图复用生图模型（公共模型自带修图能力）</span>
+        )}
+        {channel === 'workflow' && saved && !saved.editModel && (
+          <span className="text-ember-400/80">未配置修图工作流 · 修图不可用</span>
+        )}
       </div>
 
       <div className="mt-4 max-w-[720px]">
@@ -1230,6 +1300,37 @@ function ImageConfigPanel({
                     ))}
                   </select>
                 )}
+                <TextField
+                  label="修图模型（可选）"
+                  hint="公共模型通常自带修图能力；留空即复用上面的生图模型。个别服务把修图拆成独立模型时在此填写。"
+                  value={form.editModel}
+                  onChange={(value) => update('editModel', value)}
+                  placeholder={form.model ? `留空 = 复用 ${form.model}` : '留空即复用生图模型'}
+                />
+                {probe.models.length > 0 && (
+                  <select
+                    value={form.editModel}
+                    onChange={(event) => update('editModel', event.target.value)}
+                    className={cx(
+                      'wb-focus h-9 w-full rounded-[6px] border border-bone-100/12 bg-ink-950/55 px-2.5 text-[11px] outline-none transition-colors hover:border-bone-100/20 focus:border-ember-400/35',
+                      form.editModel ? 'text-bone-100' : 'text-bone-500',
+                    )}
+                  >
+                    <option value="">— 修图复用生图模型（推荐）—</option>
+                    {probe.models.map((model) => (
+                      <option key={model} value={model}>
+                        {model}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <TextField
+                  label="多图字段名（可选）"
+                  hint="参考图多于一张时，发给上游的图片字段名。留空自动依次试 image → image[] → images → image1/image2；上游有怪癖时在此指定。"
+                  value={form.editImageField}
+                  onChange={(value) => update('editImageField', value)}
+                  placeholder="留空 = 自动试探"
+                />
                 <div>
                   <TextField
                     label="API Key"
@@ -1272,8 +1373,8 @@ function ImageConfigPanel({
             ) : (
               <>
                 <TextField
-                  label="工作流 ID"
-                  hint="从 /api/workflow/list 拉取后选择；提交时作为 workflow_id"
+                  label="生图工作流"
+                  hint="从 /api/workflow/list 拉取后选择；提交时作为 workflow_id（空图起稿用）"
                   value={form.model}
                   onChange={(value) => update('model', value)}
                   placeholder="先拉取工作流，或直接输入 workflow_id"
@@ -1297,26 +1398,84 @@ function ImageConfigPanel({
                     ))}
                   </select>
                 )}
-                <div className="grid grid-cols-2 gap-3">
+                <div className="rounded-[6px] border border-ember-400/20 bg-ember-400/[0.03] p-3">
                   <TextField
-                    label="采样步数"
-                    hint="steps，1–100，默认 20"
+                    label="修图工作流"
+                    hint="独立于生图的第二个 workflow（如 Qwen-Image-Edit）。留空 = 该渠道不支持修图，不会拿生图工作流顶替。"
+                    value={form.editModel}
+                    onChange={(value) => update('editModel', value)}
+                    placeholder="留空表示不启用修图"
+                  />
+                  {probe.workflows.length > 0 && (
+                    <select
+                      value={form.editModel}
+                      onChange={(event) => update('editModel', event.target.value)}
+                      className={cx(
+                        'wb-focus mt-2 h-9 w-full rounded-[6px] border border-bone-100/12 bg-ink-950/55 px-2.5 text-[11px] outline-none transition-colors hover:border-bone-100/20 focus:border-ember-400/35',
+                        form.editModel ? 'text-bone-100' : 'text-bone-500',
+                      )}
+                    >
+                      <option value="">— 不启用修图 —</option>
+                      {probe.workflows.map((workflow) => (
+                        <option key={workflow.id} value={workflow.id}>
+                          {workflow.name && workflow.name !== workflow.id
+                            ? `${workflow.name}（${workflow.id}）`
+                            : workflow.id}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <div className="mt-2 grid grid-cols-2 gap-3">
+                    <TextField
+                      label="图片输入字段"
+                      hint="修图工作流里接收原图的变量名"
+                      value={form.editImageField}
+                      onChange={(value) => update('editImageField', value)}
+                      placeholder="image"
+                    />
+                    <label className="block">
+                      <span className="font-mono text-[8px] tracking-[0.12em] text-bone-500">图片传入方式</span>
+                      <select
+                        value={form.editImageMode}
+                        onChange={(event) => update('editImageMode', event.target.value)}
+                        className="wb-focus mt-1 h-9 w-full rounded-[6px] border border-bone-100/12 bg-ink-950/55 px-2.5 text-[10.5px] text-bone-100 outline-none transition-colors hover:border-bone-100/20 focus:border-ember-400/35"
+                      >
+                        {IMAGE_MODE_OPTIONS.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-3">
+                  <TextField
+                    label="生图步数"
+                    hint="steps，1–100"
                     value={form.steps}
                     onChange={(value) => update('steps', value)}
                     placeholder="20"
                   />
                   <TextField
+                    label="修图步数"
+                    hint="editSteps，1–100"
+                    value={form.editSteps}
+                    onChange={(value) => update('editSteps', value)}
+                    placeholder="20"
+                  />
+                  <TextField
                     label="像素量（百万）"
-                    hint="megapixels，0.1–16，默认 1"
+                    hint="megapixels，仅生图"
                     value={form.megapixels}
                     onChange={(value) => update('megapixels', value)}
                     placeholder="1"
                   />
                 </div>
                 <div className="rounded-[6px] border border-bone-100/[0.08] bg-white/[0.015] px-3 py-2.5 text-[10px] leading-5 text-bone-500">
-                  调用控制面板的 <span className="font-mono text-bone-300">/api/workflow/generate</span> 提交工作流，
-                  轮询 <span className="font-mono text-bone-300">/api/workflow/result</span> 取图；
-                  提示词、负向词、画幅与步数会写入工作流的输入参数。
+                  生图走 <span className="font-mono text-bone-300">/api/workflow/generate</span>（提示词 + 画幅 +
+                  步数）；修图走同一个提交端点，但换成<b className="text-bone-300">修图工作流</b>并把原图按上面的字段
+                  传进去——两者的 workflow_id、输入参数、步数都是分开的。
                 </div>
               </>
             )}
@@ -1327,7 +1486,7 @@ function ImageConfigPanel({
           <section className="mt-4 rounded-[7px] border border-jade-400/20 bg-jade-400/[0.03] p-3.5">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-bone-300">
               <span className="font-mono text-[9px] tracking-[0.12em] text-jade-300">WORKFLOW API</span>
-              <span className="text-bone-500">{probe.workflows.length} 个可用工作流</span>
+              <span className="text-bone-500">{probe.workflows.length} 个可用工作流 · 点击设为生图工作流</span>
             </div>
             <div className="mt-2 flex max-h-[120px] flex-wrap gap-1 overflow-y-auto">
               {probe.workflows.slice(0, 40).map((workflow) => (
@@ -1381,7 +1540,7 @@ function ImageConfigPanel({
             保存生图配置
           </button>
           <span className="text-[9px] leading-4 text-bone-500">
-            保存当前渠道即切换生图路由；生图调用由后续「人物参考图」步骤使用。
+            保存当前渠道即切换图像路由；生图与修图分别按上面的模型/工作流走，互不顶替。
           </span>
         </section>
       </div>

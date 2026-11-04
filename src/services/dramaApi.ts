@@ -178,9 +178,27 @@ export interface ImageChannelConfig {
   configured: boolean;
   /** public = 模型 ID；workflow = workflow_id（如 API-B18-Qwenimage2.1）。 */
   model: string;
+  /**
+   * 修图模型 / 工作流：
+   * public 的模型自带修图能力，留空即复用 model；workflow 的生图与修图是两个独立
+   * workflow，留空表示该渠道不支持修图。
+   */
+  editModel?: string;
+  /** public 且 editModel 留空：修图复用生图模型。 */
+  editModelInherited?: boolean;
+  /** 实际生效的修图模型/工作流（继承后解析结果）。 */
+  resolvedEditModel?: string;
+  /** 每个操作的渠道可用性，由后端按「地址 + 对应模型」判定。 */
+  capabilities?: { generate: boolean; edit: boolean };
   timeoutSec: number;
-  /** 仅 workflow 通道：采样步数。 */
+  /** 仅 workflow 通道：生图采样步数。 */
   steps?: number;
+  /** 仅 workflow 通道：修图采样步数。 */
+  editSteps?: number;
+  /** 仅 workflow 通道：修图工作流接收图片的字段名。 */
+  editImageField?: string;
+  /** 仅 workflow 通道：图片传给工作流的方式。 */
+  editImageMode?: 'auto' | 'upload' | 'base64';
   /** 仅 workflow 通道：目标像素量（百万）。 */
   megapixels?: number;
 }
@@ -196,8 +214,12 @@ export interface ImageConfigPatch {
   apiKey?: string;
   clearApiKey?: boolean;
   model?: string;
+  editModel?: string;
   timeoutSec?: number;
   steps?: number;
+  editSteps?: number;
+  editImageField?: string;
+  editImageMode?: 'auto' | 'upload' | 'base64';
   megapixels?: number;
 }
 
@@ -236,6 +258,398 @@ export interface CharacterImageRequest {
   channel?: ImageChannel;
   size?: string;
   requestId?: string;
+}
+
+/** 场景空镜：prompt 直接取 screenplay.json 的 scene.imagePrompt（已并入项目画风）。 */
+export interface SceneImageRequest {
+  sceneId?: string;
+  prompt: string;
+  negativePrompt?: string;
+  channel?: ImageChannel;
+  size?: string;
+  requestId?: string;
+}
+
+export interface GeneratedSceneImage {
+  blob: Blob;
+  sceneId: string;
+  channel: string;
+  model: string;
+  size: string;
+  latencyMs: number;
+  createdAt: number;
+}
+
+/** 修图请求：原图 + 修改指令。与生图是两个操作，渠道上分别路由到生图模型 / 修图模型。 */
+export interface ImageEditRequest {
+  kind: 'character' | 'scene';
+  targetId: string;
+  /** data URL 或裸 base64 */
+  image: string;
+  /** 要改的地方（中文指令即可，由后端套上「锁构图」的修图模板） */
+  instruction: string;
+  negativePrompt?: string;
+  channel?: ImageChannel;
+  requestId?: string;
+}
+
+export interface GeneratedImageEdit {
+  blob: Blob;
+  kind: 'character' | 'scene';
+  targetId: string;
+  channel: string;
+  operation: string;
+  model: string;
+  latencyMs: number;
+  createdAt: number;
+}
+
+/** 生成结果的视觉评价：由当前文本模型（需支持图片输入）打分并给出可执行的修改方向。 */
+export interface ImageReviewIssue {
+  severity: 'high' | 'medium' | 'low';
+  detail: string;
+}
+
+export interface ImageReview {
+  score: number | null;
+  verdict: string;
+  positives: string[];
+  issues: ImageReviewIssue[];
+  suggestions: string[];
+  /** 英文短语：并入正向提示词 */
+  promptAdd: string;
+  /** 英文短语：追加负向词 */
+  negativeAdd: string;
+  kind: 'character' | 'scene';
+  model: string;
+  latencyMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  createdAt: number;
+}
+
+export interface ImageReviewRequest {
+  kind: 'character' | 'scene';
+  /** data URL 或裸 base64 */
+  image: string;
+  name?: string;
+  prompt?: string;
+  negativePrompt?: string;
+  style?: string;
+  description?: string;
+}
+
+/* ───────────────────────── 分镜 ───────────────────────── */
+
+/** 分镜 = 一次视频生成调用；H3 单段 4–15 秒，因此每镜时长必须在区间内。 */
+export interface StoryboardShot {
+  id: string;
+  index: number;
+  sceneId: string;
+  sceneIndex: number;
+  sceneTitle: string;
+  sceneSlug: string;
+  /** 来源幕 */
+  actId: string;
+  actIndex: number;
+  actHeading: string;
+  /** 同一幕被拆成多镜时的序号与总数 */
+  part: number;
+  parts: number;
+  durationSec: number;
+  shotSize: 'ELS' | 'LS' | 'MS' | 'MCU' | 'CU' | 'ECU';
+  cameraAngle: string;
+  cameraMove: string;
+  description: string;
+  action: string;
+  characters: string[];
+  dialogue: { character: string; line: string }[];
+  narration: string;
+  /** 可直接投喂 MiniMax H3 的视频提示词（英文单段） */
+  videoPrompt: string;
+  continuity: string;
+  /** 这一镜需要几帧关键帧（1–3）：由画面变化幅度决定，不是固定三帧 */
+  keyframeCount: number;
+  /** 对应的帧角色，与 keyframeCount 一一对应（1→起幅，2→起幅+落幅，3→起中落） */
+  keyframeRoles: KeyframeRole[];
+  /** 为什么需要这么多帧（中文，模型给的理由） */
+  keyframeReason: string;
+}
+
+export interface StoryboardLimits {
+  minShotSec: number;
+  maxShotSec: number;
+  promptLimit: number;
+}
+
+export interface StoryboardSkill {
+  name: string;
+  version: string;
+  loaded: boolean;
+  fingerprint: string;
+}
+
+export interface StoryboardStats {
+  shots: number;
+  acts: number;
+  actsCovered: number;
+  actsSplit: number;
+  totalDurationSec: number;
+  maxShotSec: number;
+  /** 本场实际需要的关键帧总数（按各镜的 keyframeCount 累加） */
+  keyframes?: number;
+  /** 只需要一帧的镜头数：分镜拆得合不合理，看这个比例最直观 */
+  singleFrameShots?: number;
+}
+
+export interface StoryboardSceneResult {
+  ok: boolean;
+  version: string;
+  sceneId: string;
+  sceneIndex: number;
+  shots: StoryboardShot[];
+  warnings: string[];
+  stats: StoryboardStats;
+  skill: StoryboardSkill;
+  limits: StoryboardLimits;
+  /** 这次分镜吃了多少项目整体设定：改设定后旧结果该重拆 */
+  setting?: { present: boolean; hash: string; chars: number };
+  model: string;
+  latencyMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  createdAt: number;
+}
+
+export interface StoryboardSceneRequest {
+  scene: ScreenplayScene;
+  characters?: { name: string; identity?: string }[];
+  style?: string;
+  /** 项目整体设定：这一部戏的改编方向与倾向性，分镜也要照着走 */
+  overallSetting?: string;
+  /** 重新拆分的修改方向（可空）：用户在重做对话框里填的理由，服务端并入用户提示词 */
+  revisionNote?: string;
+}
+
+export interface StoryboardSkillInfo extends StoryboardSkill {
+  skillVersion: string;
+  chars: number;
+  limits: StoryboardLimits;
+  contractVersion: string;
+}
+
+/** 分镜的本地状态：按场记录，便于逐场续跑与跳过。 */
+export interface StoryboardSceneState {
+  sceneId: string;
+  status: 'done' | 'failed';
+  updatedAt: number;
+  shots: number;
+  totalDurationSec: number;
+  error?: string;
+  warnings?: string[];
+}
+
+export interface StoryboardData {
+  version: string;
+  projectId: string;
+  sourceHash: string;
+  createdAt: number;
+  updatedAt: number;
+  model: string;
+  skill: { name: string; version: string };
+  /** 生成时用的项目整体设定指纹：设定改过就提示重拆，别让旧分镜继续错下去 */
+  settingSignature?: string;
+  stats: { shots: number; scenes: number; acts: number; totalDurationSec: number; maxShotSec: number };
+  shots: StoryboardShot[];
+  scenes: Record<string, StoryboardSceneState>;
+  warnings: string[];
+}
+
+/**
+ * 项目设定的稳定指纹（FNV-1a 32 位）。
+ * 只用于前端「设定改过了」的比对，不上送、不与服务端 sha256 混用。
+ */
+export function settingSignature(text?: string | null): string {
+  const value = (text ?? '').trim();
+  if (!value) return 'none';
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `${hash.toString(16)}-${value.length}`;
+}
+
+/* ───────────────────────── 关键帧 / 视频任务 ───────────────────────── */
+
+/** 一个分镜的三帧：起幅、中段、落幅。既是故事板，也是视频生成的参考帧。 */
+export type KeyframeRole = 'first' | 'mid' | 'last';
+
+/** 生成顺序即数组顺序：先起幅，再由起幅推出中段与落幅。 */
+export const KEYFRAME_ROLES: KeyframeRole[] = ['first', 'mid', 'last'];
+
+/**
+ * 帧数 → 具体角色。一镜要几帧由分镜决定（画面变化大才需要更多帧），
+ * 不是每镜固定三帧：角色维持一个动作的镜头，一帧就够。
+ */
+export const KEYFRAME_ROLES_FOR_COUNT: Record<number, KeyframeRole[]> = {
+  1: ['first'],
+  2: ['first', 'last'],
+  3: ['first', 'mid', 'last'],
+};
+
+/** 取某镜真正需要的帧；老分镜数据没有 keyframeRoles 时只要求起幅，不硬凑三帧。 */
+export function keyframeRolesOf(shot: {
+  keyframeRoles?: KeyframeRole[];
+  keyframeCount?: number;
+}): KeyframeRole[] {
+  const planned = shot.keyframeRoles?.filter((role) => KEYFRAME_ROLES.includes(role)) ?? [];
+  if (planned.length) return planned;
+  const count = Math.max(1, Math.min(3, Math.round(shot.keyframeCount ?? 1)));
+  return KEYFRAME_ROLES_FOR_COUNT[count] ?? ['first'];
+}
+
+
+export const KEYFRAME_ROLE_LABELS: Record<KeyframeRole, string> = {
+  first: '起幅',
+  mid: '中段',
+  last: '落幅',
+};
+
+/** 关键帧参考图：角色设定图定人，场景空镜定屋子和光。 */
+export interface KeyframeReference {
+  role: 'character' | 'scene' | 'other';
+  /** 角色 id 或场景 id，仅用于回显与排查。 */
+  id?: string;
+  /** data URL */
+  image: string;
+}
+
+/** 参考图就绪情况：有角色的镜头必须先有角色设定图，否则不允许生成。 */
+export interface KeyframeReferenceStatus {
+  /** 本镜出场人物数 */
+  requested: number;
+  /** 已生成设定图的人物数（最多按 2 张统计） */
+  characters: number;
+  /** 本场是否已有场景空镜 */
+  scene: boolean;
+}
+
+export interface KeyframeRequest {
+  shot: StoryboardShot;
+  role: KeyframeRole;
+  shotId?: string;
+  /** 项目统一画风；只用于文生图那一帧。 */
+  style?: string;
+  negativePrompt?: string;
+  /** 上一帧（通常是起幅）的 data URL；给了就在它上面推进动作，保证主体一致。 */
+  anchorImage?: string;
+  /** 角色设定图 + 场景空镜；没有锚图时用它合成这一帧，别让模型凭空造人。 */
+  references?: KeyframeReference[];
+  /**
+   * 有角色的镜头置 true：服务端在既无锚图又无参考图时直接拒绝，
+   * 不静默降级成纯文字生成——那样出来的脸一定不是这个角色。
+   */
+  requireReferences?: boolean;
+  mode?: 'auto' | 'generate' | 'edit';
+  /** 重新生成这一帧的修改方向（可空）：并入画面提示词或修图指令 */
+  revisionNote?: string;
+  channel?: ImageChannel;
+  size?: string;
+  requestId?: string;
+}
+
+export interface GeneratedKeyframe {
+  blob: Blob;
+  shotId: string;
+  role: KeyframeRole;
+  /** generate = 文生图，edit = 在锚图上推进动作。 */
+  operation: string;
+  /** anchor-edit / reference-compose / text-only，用来判断这一帧有没有真的参考到人景。 */
+  source: string;
+  /** 实际吃到几张参考图、分别是什么角色。 */
+  referenceRoles: string[];
+  channel: string;
+  model: string;
+  size: string;
+  latencyMs: number;
+  createdAt: number;
+}
+
+/** 视频任务的参考帧：有图就带 image，只有尺寸时给 bytes（装配校验用）。 */
+export interface VideoTaskReference {
+  role: KeyframeRole | 'reference';
+  image?: string;
+  mime?: string;
+  bytes?: number;
+}
+
+export interface VideoTaskRequest {
+  shotId: string;
+  prompt: string;
+  durationSec: number;
+  references?: VideoTaskReference[];
+  dryRun?: boolean;
+}
+
+export interface AssembledVideoReference {
+  order: number;
+  role: KeyframeRole | 'reference';
+  mime: string;
+  bytes: number;
+  sha256: string;
+  verified: boolean;
+}
+
+/**
+ * 视频任务：只描述「生成一条视频需要什么」。
+ * vendorContract 刻意留空——厂商请求格式（模型/分辨率/帧率/字段名）还没定。
+ */
+export interface AssembledVideoTask {
+  contractVersion: string;
+  shotId: string;
+  durationSec: number;
+  prompt: string;
+  promptLength: number;
+  references: AssembledVideoReference[];
+  referenceCount: number;
+  verifiedReferenceCount: number;
+  vendorContract: null;
+  createdAt: number;
+}
+
+export interface VideoTaskResult {
+  ok: boolean;
+  status: 'ready' | 'contract-pending';
+  task: AssembledVideoTask;
+  warnings: string[];
+  error?: string;
+}
+
+/* ───────────────────────── 拍摄（逐镜 Take） ───────────────────────── */
+
+/** 一条镜头的拍摄记录。视频契约没定之前只存装配结果，状态固定为 contract-pending。 */
+export interface ShootTake {
+  shotId: string;
+  sceneId: string;
+  index: number;
+  status: 'contract-pending' | 'failed';
+  contractVersion: string;
+  durationSec: number;
+  promptLength: number;
+  referenceCount: number;
+  verifiedReferenceCount: number;
+  warnings: string[];
+  assembledAt: number;
+  error?: string;
+}
+
+export interface ShootData {
+  version: string;
+  projectId: string;
+  updatedAt: number;
+  /** key 是 shotId：重拍覆盖同一条，不做多 Take 版本。 */
+  takes: Record<string, ShootTake>;
 }
 
 /* ───────────────────────── 项目 / 原文 ───────────────────────── */
@@ -659,6 +1073,8 @@ export interface ScreenplayJobRequest extends AnalysisJobRequest {
   report: CastingReport;
   screenplay?: ScreenplayData;
   onlySceneId?: string;
+  /** 重写理由（可空）：重新改编/重写本场时的修改方向，服务端并入编剧提示词 */
+  revisionNote?: string;
 }
 
 export interface AnalysisJobResult {
@@ -676,6 +1092,45 @@ export interface ScreenplayJobResult {
 }
 
 /* ───────────────────────── API ───────────────────────── */
+
+/** 生图类请求的共用壳：返回原始字节与响应头，人物图 / 场景图各自组装结果对象。 */
+async function postImageBlob(
+  path: string,
+  body: unknown,
+  timeoutMs: number,
+): Promise<{ blob: Blob; headers: Headers }> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${DRAMA_API_BASE}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      let detail = `${response.status} ${response.statusText}`;
+      try {
+        const payload = (await response.json()) as { error?: string };
+        if (payload?.error) detail = payload.error;
+      } catch {
+        /* 非 JSON 错误体 */
+      }
+      throw new Error(detail);
+    }
+    return { blob: await response.blob(), headers: response.headers };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new Error(`生图请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
+    }
+    if (error instanceof TypeError) {
+      throw new Error('无法连接分析服务，请检查后端是否已启动');
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 export const dramaApi = {
   health: () => request<Health>('/api/drama/health', {}, 6_000),
@@ -708,48 +1163,95 @@ export const dramaApi = {
     body: CharacterImageRequest,
     timeoutMs = 600_000,
   ): Promise<GeneratedCharacterImage> => {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-    const characterId = body.characterId ?? 'character';
-    try {
-      const response = await fetch(`${DRAMA_API_BASE}/api/drama/character-image`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        let detail = `${response.status} ${response.statusText}`;
-        try {
-          const payload = (await response.json()) as { error?: string };
-          if (payload?.error) detail = payload.error;
-        } catch {
-          /* 非 JSON 错误体 */
-        }
-        throw new Error(detail);
-      }
-      const blob = await response.blob();
-      return {
-        blob,
-        characterId,
-        channel: response.headers.get('X-Image-Channel') ?? '',
-        model: response.headers.get('X-Image-Model') ?? '',
-        size: response.headers.get('X-Image-Size') ?? '',
-        latencyMs: Number(response.headers.get('X-Image-Latency-Ms') ?? 0),
-        createdAt: Number(response.headers.get('X-Image-Created-At') ?? Date.now()),
-      };
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        throw new Error(`生图请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
-      }
-      if (error instanceof TypeError) {
-        throw new Error('无法连接分析服务，请检查后端是否已启动');
-      }
-      throw error;
-    } finally {
-      window.clearTimeout(timer);
-    }
+    const { blob, headers } = await postImageBlob('/api/drama/character-image', body, timeoutMs);
+    return {
+      blob,
+      characterId: body.characterId ?? 'character',
+      channel: headers.get('X-Image-Channel') ?? '',
+      model: headers.get('X-Image-Model') ?? '',
+      size: headers.get('X-Image-Size') ?? '',
+      latencyMs: Number(headers.get('X-Image-Latency-Ms') ?? 0),
+      createdAt: Number(headers.get('X-Image-Created-At') ?? Date.now()),
+    };
   },
+  /** 场景空镜：同一中转通道，提示词框架换成「无人物的 establishing shot」。 */
+  generateSceneImage: async (
+    body: SceneImageRequest,
+    timeoutMs = 600_000,
+  ): Promise<GeneratedSceneImage> => {
+    const { blob, headers } = await postImageBlob('/api/drama/scene-image', body, timeoutMs);
+    return {
+      blob,
+      sceneId: body.sceneId ?? 'scene',
+      channel: headers.get('X-Image-Channel') ?? '',
+      model: headers.get('X-Image-Model') ?? '',
+      size: headers.get('X-Image-Size') ?? '',
+      latencyMs: Number(headers.get('X-Image-Latency-Ms') ?? 0),
+      createdAt: Number(headers.get('X-Image-Created-At') ?? Date.now()),
+    };
+  },
+  /** 图片评价：把生成结果交给带视觉能力的文本模型，返回评分与修改建议。 */
+  reviewImage: (body: ImageReviewRequest, timeoutMs = 180_000) =>
+    request<ImageReview>('/api/drama/image-review', { method: 'POST', body: JSON.stringify(body) }, timeoutMs),
+  /**
+   * 修图纯中转：原图 + 修改指令 → 新 PNG。
+   * 公共渠道走 images/edits（同一模型）；工作流渠道走独立的 editModel 工作流。
+   */
+  editImage: async (body: ImageEditRequest, timeoutMs = 600_000): Promise<GeneratedImageEdit> => {
+    const { blob, headers } = await postImageBlob('/api/drama/image-edit', body, timeoutMs);
+    return {
+      blob,
+      kind: body.kind,
+      targetId: body.targetId,
+      channel: headers.get('X-Image-Channel') ?? '',
+      operation: headers.get('X-Image-Operation') ?? 'edit',
+      model: headers.get('X-Image-Model') ?? '',
+      latencyMs: Number(headers.get('X-Image-Latency-Ms') ?? 0),
+      createdAt: Number(headers.get('X-Image-Created-At') ?? Date.now()),
+    };
+  },
+  /**
+   * 分镜纯中转：一场戏的全部幕 → 分镜表（每镜 ≤15 秒，含 H3 视频提示词）。
+   * 系统提示词来自 skills/minimax-h3-storyboard，服务端不落盘。
+   */
+  storyboardScene: (body: StoryboardSceneRequest, timeoutMs = 240_000) =>
+    request<StoryboardSceneResult>(
+      '/api/drama/storyboard/scene',
+      { method: 'POST', body: JSON.stringify(body) },
+      timeoutMs,
+    ),
+  /** 分镜技能自述：是否加载到技能文件、时长上限、提示词上限。 */
+  storyboardSkill: () => request<StoryboardSkillInfo>('/api/drama/storyboard/skill', {}, 10_000),
+  /**
+   * 分镜关键帧：一帧一帧出图。
+   * 起幅走文生图；其余帧带上 anchorImage 走修图，保证同一镜的帧是同一个主体、同一处场景。
+   */
+  shotKeyframe: async (body: KeyframeRequest, timeoutMs = 600_000): Promise<GeneratedKeyframe> => {
+    const { blob, headers } = await postImageBlob('/api/drama/shot-keyframe', body, timeoutMs);
+    return {
+      blob,
+      shotId: body.shotId ?? body.shot.id,
+      role: (headers.get('X-Image-Keyframe-Role') as KeyframeRole | null) ?? body.role,
+      operation: headers.get('X-Image-Keyframe-Operation') ?? 'generate',
+      source: headers.get('X-Image-Keyframe-Source') ?? '',
+      referenceRoles: (headers.get('X-Image-Keyframe-Ref-Roles') ?? '')
+        .split(',')
+        .map((row) => row.trim())
+        .filter(Boolean),
+      channel: headers.get('X-Image-Channel') ?? '',
+      model: headers.get('X-Image-Model') ?? '',
+      size: headers.get('X-Image-Size') ?? '',
+      latencyMs: Number(headers.get('X-Image-Latency-Ms') ?? 0),
+      createdAt: Number(headers.get('X-Image-Created-At') ?? Date.now()),
+    };
+  },
+  /** 视频任务装配：dryRun 只校验结构，不调用任何厂商接口。 */
+  assembleVideoTask: (body: VideoTaskRequest) =>
+    request<VideoTaskResult>(
+      '/api/drama/video-task',
+      { method: 'POST', body: JSON.stringify({ ...body, dryRun: true }) },
+      30_000,
+    ),
   /** 原文规范化 + 切章 + hash；不落盘，供浏览器写入本地文件夹。 */
   prepareSource: (payload: { text: string; title?: string }) =>
     request<PrepareSourceResponse>(

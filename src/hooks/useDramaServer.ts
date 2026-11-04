@@ -1,23 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   dramaApi,
+  keyframeRolesOf,
   type ApiError,
   type CastingReport,
   type DramaJob,
   type DramaProject,
   type GeneratedCharacterImage,
+  type GeneratedImageEdit,
+  type GeneratedKeyframe,
+  type GeneratedSceneImage,
   type Health,
+  type ImageReview,
   type ImageConfigPatch,
   type ImageTestResult,
   type JobStatus,
+  type KeyframeReference,
+  type KeyframeReferenceStatus,
+  type KeyframeRole,
   type ModelConfig,
   type ModelConfigPatch,
   type ModelTestResult,
   type ScreenplayData,
   type ScreenplayJob,
+  type ShootData,
   type SourceData,
+  type StoryboardData,
+  type StoryboardSceneResult,
+  type StoryboardShot,
+  type VideoTaskReference,
+  type VideoTaskResult,
 } from '@/services/dramaApi';
 import { bindProjectDir, type ProjectDirHandle } from '@/services/localImageStore';
+import { blobToDataUrl } from '@/services/imageUtils';
 import {
   clearLocalDerived,
   getLocalFolderPermission,
@@ -38,6 +53,17 @@ import {
   saveLocalCharacterImage,
   saveLocalReport,
   saveLocalScreenplay,
+  saveLocalStoryboard,
+  readLocalStoryboard,
+  saveLocalKeyframe,
+  readLocalKeyframe,
+  listLocalKeyframeRoles,
+  readLocalCharacterImage,
+  readLocalSceneImage,
+  localCharacterImageExists,
+  localSceneImageExists,
+  saveLocalShoot,
+  readLocalShoot,
   upsertLocalProject,
   writeLocalProjectMeta,
   writeLocalSource,
@@ -103,6 +129,11 @@ const INITIAL_STATE: DramaServerState = {
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
+}
+
+/** 把「评价建议」的英文短语并入原提示词；两端为空时不产生多余逗号。 */
+function joinPrompt(base: string | undefined, extra: string | undefined): string {
+  return [base?.trim(), extra?.trim()].filter(Boolean).join(', ');
 }
 
 function isApiError(error: unknown, status: number): boolean {
@@ -915,16 +946,20 @@ export function useDramaServer() {
   );
 
   const generateCharacterImage = useCallback(
-    async (characterId: string): Promise<GeneratedCharacterImage> => {
+    async (
+      characterId: string,
+      patch?: { promptAdd?: string; negativeAdd?: string },
+    ): Promise<GeneratedCharacterImage> => {
       const project = projectRef.current;
       const character = reportRef.current?.characters.find((row) => row.id === characterId);
       if (!project) throw new Error('请先打开本地项目');
-      const prompt = character?.visual?.imagePrompt?.trim();
-      if (!prompt) throw new Error('该人物还没有形象定稿，请先完成人物分析');
+      const base = character?.visual?.imagePrompt?.trim();
+      if (!base) throw new Error('该人物还没有形象定稿，请先完成人物分析');
+      const prompt = joinPrompt(base, patch?.promptAdd);
       return dramaApi.generateCharacterImage({
         characterId,
         prompt,
-        negativePrompt: character?.visual?.negativePrompt ?? '',
+        negativePrompt: joinPrompt(character?.visual?.negativePrompt, patch?.negativeAdd),
         style: project.imageStyle ?? '',
         requestId: `${project.id}:${characterId}:${Date.now()}`,
       });
@@ -940,6 +975,282 @@ export function useDramaServer() {
     },
     [],
   );
+
+  const generateSceneImage = useCallback(
+    async (
+      sceneId: string,
+      patch?: { promptAdd?: string; negativeAdd?: string },
+    ): Promise<GeneratedSceneImage> => {
+      const project = projectRef.current;
+      const scene = screenplayRef.current?.scenes.find((row) => row.id === sceneId);
+      if (!project) throw new Error('请先打开本地项目');
+      if (!scene) throw new Error('找不到该场次，请刷新后重试');
+      const base = scene.imagePrompt?.trim();
+      if (!base) throw new Error('该场次还没有空镜提示词，请重新改编本场');
+      return dramaApi.generateSceneImage({
+        sceneId,
+        prompt: joinPrompt(base, patch?.promptAdd),
+        negativePrompt: joinPrompt(scene.negativePrompt, patch?.negativeAdd),
+        size: '1216x832',
+        requestId: `${project.id}:${sceneId}:${Date.now()}`,
+      });
+    },
+    [],
+  );
+
+  /** 修图：在原图上按指令修改。渠道与生图分开——工作流渠道走独立的修图 workflow。 */
+  const editCharacterImage = useCallback(
+    async (characterId: string, blob: Blob, instruction: string): Promise<GeneratedImageEdit> => {
+      const project = projectRef.current;
+      const character = reportRef.current?.characters.find((row) => row.id === characterId);
+      if (!project) throw new Error('请先打开本地项目');
+      if (!character) throw new Error('找不到该人物，请刷新后重试');
+      const text = instruction.trim();
+      if (!text) throw new Error('请先给出要改的地方');
+      return dramaApi.editImage({
+        kind: 'character',
+        targetId: characterId,
+        image: await blobToDataUrl(blob),
+        instruction: text,
+        negativePrompt: character.visual?.negativePrompt ?? '',
+        requestId: `${project.id}:${characterId}:edit:${Date.now()}`,
+      });
+    },
+    [],
+  );
+
+  const editSceneImage = useCallback(
+    async (sceneId: string, blob: Blob, instruction: string): Promise<GeneratedImageEdit> => {
+      const project = projectRef.current;
+      const scene = screenplayRef.current?.scenes.find((row) => row.id === sceneId);
+      if (!project) throw new Error('请先打开本地项目');
+      if (!scene) throw new Error('找不到该场次，请刷新后重试');
+      const text = instruction.trim();
+      if (!text) throw new Error('请先给出要改的地方');
+      return dramaApi.editImage({
+        kind: 'scene',
+        targetId: sceneId,
+        image: await blobToDataUrl(blob),
+        instruction: text,
+        negativePrompt: scene.negativePrompt ?? '',
+        requestId: `${project.id}:${sceneId}:edit:${Date.now()}`,
+      });
+    },
+    [],
+  );
+
+  /** 把生成结果交给带视觉能力的文本模型评价；风格与提示词从本地项目取，避免前端各处拼装。 */
+  const reviewCharacterImage = useCallback(
+    async (characterId: string, blob: Blob): Promise<ImageReview> => {
+      const project = projectRef.current;
+      const character = reportRef.current?.characters.find((row) => row.id === characterId);
+      if (!project) throw new Error('请先打开本地项目');
+      if (!character) throw new Error('找不到该人物，请刷新后重试');
+      return dramaApi.reviewImage({
+        kind: 'character',
+        image: await blobToDataUrl(blob),
+        name: character.name,
+        prompt: character.visual?.imagePrompt ?? '',
+        negativePrompt: character.visual?.negativePrompt ?? '',
+        style: project.imageStyle ?? '',
+        description: character.visual?.description ?? '',
+      });
+    },
+    [],
+  );
+
+  const reviewSceneImage = useCallback(
+    async (sceneId: string, blob: Blob): Promise<ImageReview> => {
+      const project = projectRef.current;
+      const scene = screenplayRef.current?.scenes.find((row) => row.id === sceneId);
+      if (!project) throw new Error('请先打开本地项目');
+      if (!scene) throw new Error('找不到该场次，请刷新后重试');
+      return dramaApi.reviewImage({
+        kind: 'scene',
+        image: await blobToDataUrl(blob),
+        name: `第 ${scene.index} 场《${scene.title}》`,
+        prompt: scene.imagePrompt ?? '',
+        negativePrompt: scene.negativePrompt ?? '',
+        style: project.imageStyle ?? '',
+        description: [scene.slug, scene.description].filter(Boolean).join(' · '),
+      });
+    },
+    [],
+  );
+
+  /* ───────────────────────── 分镜：按场生成，逐场可续跑 ───────────────────────── */
+
+  /**
+   * 一场戏 → 分镜表。技能与时长上限在服务端，前端只负责把场次、人物表与
+   * 项目整体设定送过去——设定是这部戏的改编方向，角色、剧本、分镜必须同一套。
+   */
+  const generateStoryboardScene = useCallback(
+    async (sceneId: string, revisionNote?: string): Promise<StoryboardSceneResult> => {
+      const project = projectRef.current;
+      const scene = screenplayRef.current?.scenes.find((row) => row.id === sceneId);
+      if (!project) throw new Error('请先打开本地项目');
+      if (!scene) throw new Error('找不到该场次，请刷新后重试');
+      if (!scene.acts?.length) throw new Error('该场次还没有幕，请先完成剧本改编');
+      return dramaApi.storyboardScene({
+        scene,
+        characters: (reportRef.current?.characters ?? []).map((row) => ({
+          name: row.name,
+          identity: row.identity,
+        })),
+        style: project.imageStyle ?? '',
+        overallSetting: project.overallSetting ?? '',
+        // 重拆方向可空：用户在重做对话框里填了就送，服务端并入用户提示词。
+        revisionNote: revisionNote?.trim() || undefined,
+      });
+    },
+    [],
+  );
+
+  const saveStoryboard = useCallback(async (data: StoryboardData) => {
+    const project = projectRef.current;
+    if (!project) throw new Error('请先打开本地项目');
+    await saveLocalStoryboard(project.id, data);
+  }, []);
+
+  const storyboardSkill = useCallback(() => dramaApi.storyboardSkill(), []);
+
+  const readStoryboard = useCallback(async (): Promise<StoryboardData | null> => {
+    const project = projectRef.current;
+    if (!project) return null;
+    return readLocalStoryboard(project.id);
+  }, []);
+
+  /* ───────────────────────── 关键帧 / 视频任务装配 ───────────────────────── */
+
+  /**
+   * 收集一镜的参考图：本镜出场人物的设定图 + 本场场景空镜。
+   * 没有参考图就退回文生图——模型只能凭空造人，画面必然跟角色设定脱节。
+   */
+  const keyframeReferences = useCallback(
+    async (shot: StoryboardShot, characterIds: string[] = []): Promise<KeyframeReference[]> => {
+      const project = projectRef.current;
+      if (!project) return [];
+      const references: KeyframeReference[] = [];
+      // 人物参考最多 2 张：再多会挤掉场景图，也容易让模型把几张脸糊在一起。
+      for (const id of characterIds.filter(Boolean).slice(0, 2)) {
+        const blob = await readLocalCharacterImage(project.id, id).catch(() => null);
+        if (blob) references.push({ role: 'character', id, image: await blobToDataUrl(blob) });
+      }
+      const scene = await readLocalSceneImage(project.id, shot.sceneId).catch(() => null);
+      if (scene) references.push({ role: 'scene', id: shot.sceneId, image: await blobToDataUrl(scene) });
+      return references;
+    },
+    [],
+  );
+
+  /**
+   * 只查参考图在不在（不读图）：本镜有角色却没有设定图时，关键帧按钮要直接禁掉。
+   */
+  const keyframeReferenceStatus = useCallback(
+    async (shot: StoryboardShot, characterIds: string[] = []): Promise<KeyframeReferenceStatus> => {
+      const project = projectRef.current;
+      const requested = shot.characters.length;
+      if (!project) return { requested, characters: 0, scene: false };
+      let characters = 0;
+      for (const id of characterIds.filter(Boolean).slice(0, 2)) {
+        if (await localCharacterImageExists(project.id, id).catch(() => false)) characters += 1;
+      }
+      const scene = await localSceneImageExists(project.id, shot.sceneId).catch(() => false);
+      return { requested, characters, scene };
+    },
+    [],
+  );
+
+  /**
+   * 生成一帧关键帧。带 anchor 时服务端走修图通道，在锚图上推进动作——
+   * 三帧分开文生图会换来三个人，参考帧就白做了。
+   */
+  const generateKeyframe = useCallback(
+    async (
+      shot: StoryboardShot,
+      role: KeyframeRole,
+      anchor?: Blob,
+      references?: KeyframeReference[],
+      revisionNote?: string,
+    ): Promise<GeneratedKeyframe> => {
+      const project = projectRef.current;
+      if (!project) throw new Error('请先打开本地项目');
+      return dramaApi.shotKeyframe({
+        shot,
+        shotId: shot.id,
+        role,
+        style: project.imageStyle ?? '',
+        anchorImage: anchor ? await blobToDataUrl(anchor) : undefined,
+        // 有锚图时不再传参考图：锚图才是这一镜唯一的主体来源。
+        references: anchor ? undefined : references,
+        // 有角色的镜头不许降级成纯文字：服务端也会按这条拒绝。
+        requireReferences: shot.characters.length > 0,
+        // 重做方向可空：填了就让模型沿方向改这一帧，而不是随机换一批。
+        revisionNote: revisionNote?.trim() || undefined,
+        size: '1216x832',
+        requestId: `${project.id}:${shot.id}:${role}:${Date.now()}`,
+      });
+    },
+    [],
+  );
+
+  const saveKeyframe = useCallback(async (shotId: string, role: KeyframeRole, blob: Blob) => {
+    const project = projectRef.current;
+    if (!project) throw new Error('请先打开本地项目');
+    await saveLocalKeyframe(project.id, shotId, role, blob);
+  }, []);
+
+  const keyframeRoles = useCallback(async (shotId: string): Promise<KeyframeRole[]> => {
+    const project = projectRef.current;
+    if (!project) return [];
+    return (await listLocalKeyframeRoles(project.id, shotId)) as KeyframeRole[];
+  }, []);
+
+  const readKeyframe = useCallback(async (shotId: string, role: KeyframeRole): Promise<Blob | null> => {
+    const project = projectRef.current;
+    if (!project) return null;
+    return readLocalKeyframe(project.id, shotId, role);
+  }, []);
+
+  /**
+   * 装配一个分镜的视频任务：把已有参考帧读出来、连同提示词与时长一起交给服务端校验。
+   * 只做装配（dryRun），不生成视频——厂商契约还没定。
+   */
+  const assembleShotVideoTask = useCallback(async (shot: StoryboardShot): Promise<VideoTaskResult> => {
+    const project = projectRef.current;
+    if (!project) throw new Error('请先打开本地项目');
+    const references: VideoTaskReference[] = [];
+    // 只挂这一镜计划内的帧：单帧镜头不必去找不存在的中段/落幅。
+    for (const role of keyframeRolesOf(shot)) {
+      const blob = await readLocalKeyframe(project.id, shot.id, role);
+      if (!blob) continue;
+      references.push({
+        role,
+        image: await blobToDataUrl(blob),
+        bytes: blob.size,
+        mime: blob.type || 'image/png',
+      });
+    }
+    return dramaApi.assembleVideoTask({
+      shotId: shot.id,
+      prompt: shot.videoPrompt,
+      durationSec: shot.durationSec,
+      references,
+      dryRun: true,
+    });
+  }, []);
+
+  const saveShoot = useCallback(async (data: ShootData) => {
+    const project = projectRef.current;
+    if (!project) throw new Error('请先打开本地项目');
+    await saveLocalShoot(project.id, data);
+  }, []);
+
+  const readShoot = useCallback(async (): Promise<ShootData | null> => {
+    const project = projectRef.current;
+    if (!project) return null;
+    return readLocalShoot(project.id);
+  }, []);
 
   /* ───────────────────────── 本地项目设置 / 剧本审批 ───────────────────────── */
 
@@ -1103,7 +1414,7 @@ export function useDramaServer() {
   }, [patch, prepareJob, rollbackJobState]);
 
   const startScreenplay = useCallback(
-    async (onlySceneId?: string): Promise<ScreenplayJob | null> => {
+    async (onlySceneId?: string, revisionNote?: string): Promise<ScreenplayJob | null> => {
       if (stateRef.current.online === false) throw new Error('分析服务未连接，请先恢复服务器连接');
       patch({ busy: onlySceneId ? `scene:${onlySceneId}` : 'screenplay', error: null });
       const before = projectRef.current;
@@ -1128,6 +1439,8 @@ export function useDramaServer() {
             report,
             screenplay: onlySceneId ? screenplay ?? undefined : undefined,
             onlySceneId,
+            // 重写方向可空：重新改编/重写本场时用户可给一句修改方向。
+            revisionNote: revisionNote?.trim() || undefined,
           });
           screenplayOnlySceneRef.current = onlySceneId ?? null;
           setState((stateNow) => ({ ...stateNow, screenplayJob: job, online: true }));
@@ -1153,7 +1466,7 @@ export function useDramaServer() {
   );
 
   const regenerateScreenplayScene = useCallback(
-    async (sceneId: string) => startScreenplay(sceneId),
+    async (sceneId: string, revisionNote?: string) => startScreenplay(sceneId, revisionNote),
     [startScreenplay],
   );
 
@@ -1195,6 +1508,24 @@ export function useDramaServer() {
     testImageConfig,
     generateCharacterImage,
     saveCharacterImage,
+    generateSceneImage,
+    editCharacterImage,
+    editSceneImage,
+    reviewCharacterImage,
+    reviewSceneImage,
+    generateStoryboardScene,
+    saveStoryboard,
+    readStoryboard,
+    storyboardSkill,
+    generateKeyframe,
+    keyframeReferences,
+    keyframeReferenceStatus,
+    saveKeyframe,
+    keyframeRoles,
+    readKeyframe,
+    assembleShotVideoTask,
+    saveShoot,
+    readShoot,
     saveProjectSettings,
     startAnalysis,
     cancelAnalysis,

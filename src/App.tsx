@@ -243,6 +243,7 @@ export default function App() {
               onOpenImport={openImport}
               onOpenCharacter={setSelectedCharacter}
               imageVersion={imageVersion}
+              onImagesGenerated={() => setImageVersion((value) => value + 1)}
             />
           </main>
         </div>
@@ -319,6 +320,8 @@ export default function App() {
           needsPermission={server.needsPermission}
           onRequestFolder={server.ensureCurrentFolder}
           onGenerateImage={server.generateCharacterImage}
+          onReviewImage={server.reviewCharacterImage}
+          onEditImage={server.editCharacterImage}
           onGenerated={() => setImageVersion((value) => value + 1)}
           onClose={() => setSelectedCharacter(null)}
           onNotify={notify}
