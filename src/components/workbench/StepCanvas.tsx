@@ -24,7 +24,6 @@ export function StepCanvas({
   onNotify,
   onSelect,
   onOpenImport,
-  onOpenModel,
   onOpenCharacter,
   imageVersion,
 }: {
@@ -33,7 +32,6 @@ export function StepCanvas({
   onNotify: (message: string) => void;
   onSelect: (id: StepId) => void;
   onOpenImport: () => void;
-  onOpenModel: () => void;
   onOpenCharacter: (character: CastingCharacter) => void;
   imageVersion: number;
 }) {
@@ -86,7 +84,6 @@ export function StepCanvas({
             loading={server.loading}
             busy={server.busy}
             onOpenImport={onOpenImport}
-            onOpenModel={onOpenModel}
             onStartAnalysis={server.startAnalysis}
             onCancelAnalysis={server.cancelAnalysis}
             onReconnect={server.refresh}

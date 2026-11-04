@@ -4,7 +4,6 @@ import { Ambient } from '@/components/workbench/Ambient';
 import { TopBar } from '@/components/workbench/TopBar';
 import { StepTrack } from '@/components/workbench/StepTrack';
 import { StepCanvas } from '@/components/workbench/StepCanvas';
-import { Inspector } from '@/components/workbench/Inspector';
 import { StatusBar } from '@/components/workbench/StatusBar';
 import { CommandPalette } from '@/components/workbench/CommandPalette';
 import { Toast, type ToastState } from '@/components/workbench/Toast';
@@ -26,9 +25,6 @@ function readStepFromUrl(): StepId {
 
 export default function App() {
   const [step, setStep] = useState<StepId>(readStepFromUrl);
-  const [inspectorOpen, setInspectorOpen] = useState(
-    () => typeof window === 'undefined' || window.innerWidth >= 1440,
-  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -86,12 +82,6 @@ export default function App() {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
       if (typing) return;
-
-      if (event.key === '[') {
-        event.preventDefault();
-        setInspectorOpen((value) => !value);
-        return;
-      }
 
       const digit = Number(event.key);
       if (Number.isInteger(digit) && digit >= 1 && digit <= STEPS.length) {
@@ -218,8 +208,6 @@ export default function App() {
           activeProjectId={server.project?.id ?? null}
           config={server.config}
           online={server.online}
-          inspectorOpen={inspectorOpen}
-          onToggleInspector={() => setInspectorOpen((value) => !value)}
           onOpenPalette={() => setPaletteOpen(true)}
           onOpenModels={openModel}
           onOpenImport={openImport}
@@ -246,15 +234,6 @@ export default function App() {
         <StepTrack active={step} approved={projectBrief.approvedSteps} onSelect={setStep} />
 
         <div className="relative flex min-h-0 min-w-0 flex-1">
-          {inspectorOpen && (
-            <button
-              type="button"
-              aria-label="关闭检视器"
-              onClick={() => setInspectorOpen(false)}
-              className="absolute inset-0 z-30 bg-ink-950/60 backdrop-blur-[1px] lg:hidden"
-            />
-          )}
-
           <main className="relative min-w-0 flex-1 shadow-[inset_0_20px_32px_-30px_rgba(0,0,0,.95)]">
             <StepCanvas
               step={step}
@@ -262,24 +241,10 @@ export default function App() {
               onNotify={notify}
               onSelect={setStep}
               onOpenImport={openImport}
-              onOpenModel={openModel}
               onOpenCharacter={setSelectedCharacter}
               imageVersion={imageVersion}
             />
           </main>
-
-          <Inspector
-            open={inspectorOpen}
-            step={activeStep}
-            project={projectBrief}
-            source={server.source}
-            report={server.report}
-            job={server.job}
-            config={server.config}
-            online={server.online}
-            onClose={() => setInspectorOpen(false)}
-            onOpenModel={openModel}
-          />
         </div>
 
         <StatusBar
@@ -297,7 +262,6 @@ export default function App() {
         <CommandPalette
           onClose={() => setPaletteOpen(false)}
           onStep={setStep}
-          onToggleInspector={() => setInspectorOpen((value) => !value)}
           onNotify={notify}
           onOpenImport={openImport}
           onOpenModel={openModel}

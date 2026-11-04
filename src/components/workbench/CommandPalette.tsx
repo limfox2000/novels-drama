@@ -6,7 +6,6 @@ import {
   CornerDownLeft,
   Film,
   Mountain,
-  PanelRight,
   Play,
   Plus,
   RefreshCw,
@@ -46,7 +45,6 @@ const STEP_ICONS: Record<StepId, LucideIcon> = {
 export function CommandPalette({
   onClose,
   onStep,
-  onToggleInspector,
   onNotify,
   onOpenImport,
   onOpenModel,
@@ -61,7 +59,6 @@ export function CommandPalette({
 }: {
   onClose: () => void;
   onStep: (id: StepId) => void;
-  onToggleInspector: () => void;
   onNotify: (message: string) => void;
   onOpenImport: () => void;
   onOpenModel: () => void;
@@ -169,19 +166,7 @@ export function CommandPalette({
       },
     ];
 
-    return [
-      ...nav,
-      ...actions,
-      {
-        id: 'inspector',
-        group: '视图',
-        label: '切换检视器',
-        detail: 'Inspector',
-        hint: '[',
-        icon: PanelRight,
-        run: () => onToggleInspector(),
-      },
-    ];
+    return [...nav, ...actions];
   }, [
     config,
     configured,
@@ -193,7 +178,6 @@ export function CommandPalette({
     onOpenModel,
     onStartAnalysis,
     onStep,
-    onToggleInspector,
     online,
     report,
     running,

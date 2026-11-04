@@ -14,7 +14,6 @@ import {
   RefreshCw,
   Save,
   ServerCrash,
-  SlidersHorizontal,
   Sparkles,
   Square,
   Upload,
@@ -56,7 +55,6 @@ export function SetupStage({
   loading,
   busy,
   onOpenImport,
-  onOpenModel,
   onStartAnalysis,
   onCancelAnalysis,
   onReconnect,
@@ -73,7 +71,6 @@ export function SetupStage({
   loading: boolean;
   busy: string | null;
   onOpenImport: () => void;
-  onOpenModel: () => void;
   onStartAnalysis: () => Promise<unknown>;
   onCancelAnalysis: () => Promise<unknown>;
   onReconnect: () => Promise<unknown>;
@@ -142,13 +139,13 @@ export function SetupStage({
       导入小说
     </ActionButton>
   ) : !configured ? (
-    <div className="flex flex-wrap gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       <ActionButton variant="ghost" onClick={onOpenImport}>
         替换原文
       </ActionButton>
-      <ActionButton variant="primary" icon={<SlidersHorizontal className="h-3.5 w-3.5" />} onClick={onOpenModel}>
-        配置模型
-      </ActionButton>
+      <span className="font-mono text-[8px] tracking-[0.1em] text-ember-300/80">
+        模型未配置 · 请在顶栏「配置文本模型」中设置
+      </span>
     </div>
   ) : (
     <div className="flex flex-wrap gap-2">
@@ -249,13 +246,6 @@ export function SetupStage({
               >
                 导入小说原文
               </ActionButton>
-              <ActionButton
-                variant="ghost"
-                icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
-                onClick={onOpenModel}
-              >
-                {configured ? '检查模型配置' : '先配置文本模型'}
-              </ActionButton>
             </div>
 
             <div className="mt-6 grid gap-3 sm:grid-cols-3">
@@ -293,7 +283,7 @@ export function SetupStage({
           </Panel>
 
           <div className="flex flex-col gap-5">
-            <ModelRouteCard config={config} online={online} onOpenModel={onOpenModel} />
+            <ModelRouteCard config={config} online={online} />
             <ContextCard source={null} config={config} estimatedUnits={0} />
           </div>
         </div>
@@ -306,7 +296,6 @@ export function SetupStage({
             source={source}
             config={config}
             onOpenImport={onOpenImport}
-            onOpenModel={onOpenModel}
           />
 
           {running && job && <AnalysisRunning job={job} onCancel={() => void cancel()} />}
@@ -357,7 +346,6 @@ export function SetupStage({
               job={job}
               busy={analysisBusy}
               onStart={() => void start()}
-              onOpenModel={onOpenModel}
             />
           )}
         </div>
@@ -650,11 +638,9 @@ function ProcessStep({ index, title, detail }: { index: string; title: string; d
 function ModelRouteCard({
   config,
   online,
-  onOpenModel,
 }: {
   config: ModelConfig | null;
   online: boolean | null;
-  onOpenModel: () => void;
 }) {
   const ready = Boolean(config?.configured);
   return (
@@ -687,22 +673,17 @@ function ModelRouteCard({
             {config?.baseUrl || '尚未填写服务地址'}
           </div>
           <div className="mt-1 font-mono text-[8px] text-bone-500/70">
-            {online === false ? '分析服务离线' : ready ? `${formatNumber(config?.contextWindow ?? 0)} tokens 上下文` : '配置后才能启动原文分析'}
+            {online === false
+              ? '分析服务离线'
+              : ready
+                ? `${formatNumber(config?.contextWindow ?? 0)} tokens 上下文`
+                : '在顶栏「配置文本模型」中设置'}
           </div>
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={onOpenModel}
-        className="wb-focus mt-4 flex w-full items-center justify-center gap-1.5 rounded-[6px] border border-bone-100/10 py-2 font-mono text-[8.5px] tracking-[0.1em] text-bone-400 transition-colors hover:border-ember-400/30 hover:text-ember-300"
-      >
-        <SlidersHorizontal className="h-3 w-3" />
-        {ready ? '打开模型配置' : '配置文本模型'}
-      </button>
-
-      <p className="mt-3 border-t border-bone-100/[0.06] pt-3 text-[9px] leading-4 text-bone-500/80">
-        生图与视频通道尚未接入；角色生成阶段只使用文本模型。
+      <p className="mt-4 border-t border-bone-100/[0.06] pt-3 text-[9px] leading-4 text-bone-500/80">
+        模型配置统一从顶栏入口进入；生图与视频通道尚未接入，角色生成阶段只使用文本模型。
       </p>
     </Panel>
   );
@@ -788,13 +769,11 @@ function SourceStrip({
   source,
   config,
   onOpenImport,
-  onOpenModel,
 }: {
   project: DramaProject | null;
   source: SourceData;
   config: ModelConfig | null;
   onOpenImport: () => void;
-  onOpenModel: () => void;
 }) {
   const firstChapters = source.chapters.slice(0, 5);
   return (
@@ -840,19 +819,18 @@ function SourceStrip({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onOpenModel}
+          <span
             className={cx(
-              'wb-focus flex h-8 items-center gap-1.5 rounded-[5px] border px-2.5 font-mono text-[8px] tracking-[0.08em] transition-colors',
+              'flex h-8 items-center gap-1.5 rounded-[5px] border px-2.5 font-mono text-[8px] tracking-[0.08em]',
               config?.configured
-                ? 'border-jade-400/20 text-jade-300/80 hover:bg-jade-400/[0.05]'
-                : 'border-ember-400/20 text-ember-300/80 hover:bg-ember-400/[0.05]',
+                ? 'border-jade-400/20 text-jade-300/80'
+                : 'border-ember-400/20 text-ember-300/80',
             )}
+            title="模型配置统一从顶栏入口进入"
           >
             <Cpu className="h-3 w-3" />
             {config?.model || '未配置模型'}
-          </button>
+          </span>
           <button
             type="button"
             onClick={onOpenImport}
@@ -874,7 +852,6 @@ function AnalysisLaunch({
   job,
   busy,
   onStart,
-  onOpenModel,
 }: {
   source: SourceData;
   config: ModelConfig | null;
@@ -883,7 +860,6 @@ function AnalysisLaunch({
   job: DramaJob | null;
   busy: boolean;
   onStart: () => void;
-  onOpenModel: () => void;
 }) {
   const ready = Boolean(config?.configured);
   const estimatedCalls = estimatedUnits > 0 ? estimatedUnits + Math.ceil(estimatedUnits / 8) + 2 : 0;
@@ -939,16 +915,9 @@ function AnalysisLaunch({
             <div className="min-w-0 flex-1">
               <div className="text-[10px] text-ember-200">文本模型尚未配置</div>
               <div className="mt-0.5 text-[9px] leading-4 text-bone-500">
-                配置服务地址、模型名和上下文窗口后才能开始分析。
+                配置服务地址、模型名和上下文窗口后才能开始分析；请使用顶栏的「配置文本模型」入口。
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onOpenModel}
-              className="wb-focus rounded-[5px] border border-ember-400/30 px-2.5 py-1.5 font-mono text-[8px] text-ember-300 transition-colors hover:bg-ember-400/[0.08]"
-            >
-              去配置
-            </button>
           </div>
         )}
 
@@ -972,7 +941,7 @@ function AnalysisLaunch({
       </Panel>
 
       <div className="flex flex-col gap-5">
-        <ModelRouteCard config={config} online={online} onOpenModel={onOpenModel} />
+        <ModelRouteCard config={config} online={online} />
         <ContextCard source={source} config={config} estimatedUnits={estimatedUnits} />
       </div>
     </div>

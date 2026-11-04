@@ -167,7 +167,8 @@ export function computeBudget(input: {
 
 /* ───────────────────────── 生图配置 ───────────────────────── */
 
-export type ImageChannel = 'public' | 'comfyui' | 'workflow';
+/** public = OpenAI 兼容生图；workflow = ComfyUI 控制面板工作流 API（私有生图统一走这里）。 */
+export type ImageChannel = 'public' | 'workflow';
 
 export interface ImageChannelConfig {
   baseUrl: string;
@@ -206,22 +207,12 @@ export interface WorkflowInfo {
   lastPromptId?: string;
 }
 
-export interface ComfyDeviceInfo {
-  name: string;
-  type: string;
-  vramTotal: number;
-}
-
 export interface ImageTestResult {
   ok: boolean;
   channel: ImageChannel;
   latencyMs: number;
   models?: string[];
   modelCount?: number;
-  comfyVersion?: string;
-  devices?: ComfyDeviceInfo[];
-  checkpoints?: string[];
-  checkpointCount?: number;
   workflows?: WorkflowInfo[];
   workflowCount?: number;
   error?: string;

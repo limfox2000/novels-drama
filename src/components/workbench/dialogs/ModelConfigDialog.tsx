@@ -19,7 +19,6 @@ import { cx } from '@/components/ui/utils';
 import {
   computeBudget,
   DEFAULT_MODEL_FORM,
-  type ComfyDeviceInfo,
   type ImageChannel,
   type ImageChannelConfig,
   type ImageConfig,
@@ -911,16 +910,10 @@ const IMAGE_CHANNEL_META: Record<
     detail: 'OpenAI 兼容生图服务 · 地址 + Key 拉取模型',
     icon: Cloud,
   },
-  comfyui: {
-    label: 'ComfyUI',
-    en: 'COMFYUI WORKFLOW',
-    detail: '本地工作流引擎 · 直连地址，无需密钥',
-    icon: Cpu,
-  },
   workflow: {
     label: '工作流 API',
     en: 'WORKFLOW API',
-    detail: 'ComfyUI 控制面板 /api/workflow · 地址 + workflow_id',
+    detail: 'ComfyUI 控制面板 /api/workflow · 地址 + workflow_id（私有生图统一走这里）',
     icon: Workflow,
   },
 };
@@ -935,21 +928,19 @@ type ImageFormState = {
 
 type ImageProbeState = {
   models: string[];
-  comfy: { comfyVersion: string; devices: ComfyDeviceInfo[]; checkpoints: string[] } | null;
   workflows: { id: string; name: string }[];
   probedBaseUrl: string;
 };
 
 const EMPTY_IMAGE_PROBE: ImageProbeState = {
   models: [],
-  comfy: null,
   workflows: [],
   probedBaseUrl: '',
 };
 
 function imageInitialForm(config: ImageChannelConfig | undefined, channel: ImageChannel): ImageFormState {
   const source = config ?? {
-    baseUrl: channel === 'comfyui' ? 'http://127.0.0.1:8188' : '',
+    baseUrl: '',
     apiKey: '',
     keySet: false,
     configured: false,
@@ -983,12 +974,10 @@ function ImageConfigPanel({
   const [channel, setChannel] = useState<ImageChannel>(config?.activeChannel ?? 'public');
   const [forms, setForms] = useState<Record<ImageChannel, ImageFormState>>(() => ({
     public: imageInitialForm(config?.channels?.public, 'public'),
-    comfyui: imageInitialForm(config?.channels?.comfyui, 'comfyui'),
     workflow: imageInitialForm(config?.channels?.workflow, 'workflow'),
   }));
   const [probes, setProbes] = useState<Record<ImageChannel, ImageProbeState>>({
     public: EMPTY_IMAGE_PROBE,
-    comfyui: EMPTY_IMAGE_PROBE,
     workflow: EMPTY_IMAGE_PROBE,
   });
   const [keyDirty, setKeyDirty] = useState(false);
@@ -999,7 +988,6 @@ function ImageConfigPanel({
   const form = forms[channel];
   const saved = config?.channels?.[channel];
   const probe = probes[channel];
-  const probeInfo = channel === 'comfyui' ? probe.comfy : null;
 
   const update = (key: keyof ImageFormState, value: string) => {
     setForms((previous) => ({
@@ -1028,14 +1016,6 @@ function ImageConfigPanel({
           ...previous,
           [target]: {
             models: result.models ?? [],
-            comfy:
-              target === 'comfyui'
-                ? {
-                    comfyVersion: result.comfyVersion ?? '',
-                    devices: result.devices ?? [],
-                    checkpoints: result.checkpoints ?? [],
-                  }
-                : null,
             workflows: target === 'workflow' ? (result.workflows ?? []) : [],
             probedBaseUrl: targetForm.baseUrl.trim(),
           },
@@ -1046,17 +1026,12 @@ function ImageConfigPanel({
             update('model', models[0]);
           }
           setMessage({ tone: 'ok', text: `拉取到 ${models.length} 个生图模型` });
-        } else if (target === 'workflow') {
+        } else {
           const workflows = result.workflows ?? [];
           if (workflows.length === 1 && targetForm.model !== workflows[0].id) {
             update('model', workflows[0].id);
           }
           setMessage({ tone: 'ok', text: `拉取到 ${workflows.length} 个工作流` });
-        } else {
-          setMessage({
-            tone: 'ok',
-            text: `已连接 ComfyUI${result.comfyVersion ? ` ${result.comfyVersion}` : ''} · ${result.checkpointCount ?? 0} 个 checkpoint`,
-          });
         }
       } else {
         setMessage({ tone: 'error', text: result.error || '探测失败' });
@@ -1123,9 +1098,7 @@ function ImageConfigPanel({
       onNotify(
         channel === 'public'
           ? `公共生图 API 已保存 · ${form.model.trim()}`
-          : channel === 'workflow'
-            ? `工作流 API 已保存 · ${form.model.trim()}`
-            : 'ComfyUI 生图渠道已保存',
+          : `工作流 API 已保存 · ${form.model.trim()}`,
       );
       onClose();
     } catch (error) {
@@ -1139,7 +1112,7 @@ function ImageConfigPanel({
     <div className="px-5 py-5">
       <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.07] pb-3">
         <span className="mr-1 font-mono text-[8px] tracking-[0.14em] text-bone-500">CHANNEL</span>
-        {(['public', 'comfyui', 'workflow'] as const).map((id) => {
+        {(['public', 'workflow'] as const).map((id) => {
           const meta = IMAGE_CHANNEL_META[id];
           const Icon = meta.icon;
           const channelSaved = config?.channels?.[id];
@@ -1185,7 +1158,7 @@ function ImageConfigPanel({
           );
         })}
         <span className="ml-auto hidden text-[9px] text-bone-500 lg:block">
-          三套渠道独立保存；保存当前渠道即切换生图路由
+          两套渠道独立保存；保存当前渠道即切换生图路由
         </span>
       </div>
 
@@ -1201,9 +1174,7 @@ function ImageConfigPanel({
               title={
                 channel === 'public'
                   ? '拉取可用生图模型列表'
-                  : channel === 'workflow'
-                    ? '连接工作流 API 并列出可用工作流'
-                    : '测试 ComfyUI 连接并列出 checkpoint'
+                  : '连接工作流 API 并列出可用工作流'
               }
             >
               {busy === 'probe' ? (
@@ -1211,7 +1182,7 @@ function ImageConfigPanel({
               ) : (
                 <RefreshCw className="h-3 w-3" strokeWidth={1.5} />
               )}
-              {channel === 'public' ? '拉取模型' : channel === 'workflow' ? '拉取工作流' : '测试连接'}
+              {channel === 'public' ? '拉取模型' : '拉取工作流'}
             </button>
           </div>
 
@@ -1221,18 +1192,14 @@ function ImageConfigPanel({
               hint={
                 channel === 'public'
                   ? 'OpenAI 兼容生图根地址；末尾的 /v1 会自动去掉'
-                  : channel === 'workflow'
-                    ? '工作流 API 根地址（自动读取 /api/workflow/list）'
-                    : 'ComfyUI 根地址（通常 http://127.0.0.1:8188）'
+                  : '工作流 API 根地址（自动读取 /api/workflow/list）'
               }
               value={form.baseUrl}
               onChange={(value) => update('baseUrl', value)}
               placeholder={
-                channel === 'comfyui'
-                  ? 'http://127.0.0.1:8188'
-                  : channel === 'workflow'
-                    ? 'https://your-workflow-host:8443'
-                    : 'https://your-image-api-host'
+                channel === 'workflow'
+                  ? 'https://your-workflow-host:8443'
+                  : 'https://your-image-api-host'
               }
               icon={<Server className="h-3.5 w-3.5" />}
             />
@@ -1302,11 +1269,6 @@ function ImageConfigPanel({
                   )}
                 </div>
               </>
-            ) : channel === 'comfyui' ? (
-              <div className="rounded-[6px] border border-bone-100/[0.08] bg-white/[0.015] px-3 py-2.5 text-[10px] leading-5 text-bone-500">
-                直连 ComfyUI 工作流引擎，<span className="text-bone-300">不需要 API Key</span>；
-                生图任务以工作流（workflow / prompt 队列）方式提交，具体模型在 ComfyUI 工作流内部选择。
-              </div>
             ) : (
               <>
                 <TextField
@@ -1360,33 +1322,6 @@ function ImageConfigPanel({
             )}
           </div>
         </section>
-
-        {channel === 'comfyui' && probeInfo && (
-          <section className="mt-4 rounded-[7px] border border-jade-400/20 bg-jade-400/[0.03] p-3.5">
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-bone-300">
-              <span className="font-mono text-[9px] tracking-[0.12em] text-jade-300">COMFYUI {probeInfo.comfyVersion || '—'}</span>
-              {probeInfo.devices.map((device, index) => (
-                <span key={`${device.name}-${index}`}>
-                  {device.name || device.type}
-                  {device.vramTotal ? ` · ${(device.vramTotal / 1024 ** 3).toFixed(1)} GB` : ''}
-                </span>
-              ))}
-              <span className="text-bone-500">{probeInfo.checkpoints.length} 个 checkpoint</span>
-            </div>
-            {probeInfo.checkpoints.length > 0 && (
-              <div className="mt-2 flex max-h-[96px] flex-wrap gap-1 overflow-y-auto">
-                {probeInfo.checkpoints.slice(0, 40).map((name) => (
-                  <span
-                    key={name}
-                    className="rounded-[3px] border border-bone-100/[0.08] px-1.5 py-0.5 font-mono text-[8.5px] text-bone-400"
-                  >
-                    {name}
-                  </span>
-                ))}
-              </div>
-            )}
-          </section>
-        )}
 
         {channel === 'workflow' && probe.workflows.length > 0 && (
           <section className="mt-4 rounded-[7px] border border-jade-400/20 bg-jade-400/[0.03] p-3.5">

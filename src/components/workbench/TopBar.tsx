@@ -4,8 +4,6 @@ import {
   ChevronDown,
   Command,
   FolderOpen,
-  PanelRightClose,
-  PanelRightOpen,
   Plus,
   Sparkles,
   Trash2,
@@ -33,8 +31,6 @@ interface TopBarProps {
   activeProjectId: string | null;
   config: ModelConfig | null;
   online: boolean | null;
-  inspectorOpen: boolean;
-  onToggleInspector: () => void;
   onOpenPalette: () => void;
   onOpenModels: () => void;
   onOpenImport: () => void;
@@ -50,8 +46,6 @@ export function TopBar({
   activeProjectId,
   config,
   online,
-  inspectorOpen,
-  onToggleInspector,
   onOpenPalette,
   onOpenModels,
   onOpenImport,
@@ -318,25 +312,6 @@ export function TopBar({
         >
           <Command className="h-3.5 w-3.5" strokeWidth={1.5} />
           <span className="hidden font-mono text-[9px] tracking-[0.12em] lg:inline">K</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onToggleInspector}
-          className={cx(
-            'wb-focus flex h-8 w-8 items-center justify-center rounded-[6px] border transition-colors',
-            inspectorOpen
-              ? 'border-ember-400/25 bg-ember-400/[0.06] text-ember-300'
-              : 'border-bone-100/10 bg-white/[0.02] text-bone-500 hover:text-bone-100',
-          )}
-          aria-label={inspectorOpen ? '收起检视器' : '展开检视器'}
-          title={inspectorOpen ? '收起检视器 [ ' : '展开检视器 [ '}
-        >
-          {inspectorOpen ? (
-            <PanelRightClose className="h-4 w-4" strokeWidth={1.5} />
-          ) : (
-            <PanelRightOpen className="h-4 w-4" strokeWidth={1.5} />
-          )}
         </button>
       </div>
     </header>

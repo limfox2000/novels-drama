@@ -97,8 +97,9 @@ novels-drama/
 │  ├─ hooks/useDramaServer.ts   # 本地优先引导、任务恢复、轮询与结果落盘
 │  └─ components/workbench/
 │     ├─ steps/CastingStage.tsx # 选角工作台主体
+│     ├─ steps/ScreenplayStage.tsx # 剧本工作台（场 / 幕）
 │     ├─ dialogs/               # 模型配置（双 profile）/ 导入 / 人物档案
-│     └─ ...                    # 顶栏、步骤轨、检视器、状态栏、命令面板
+│     └─ ...                    # 顶栏、步骤轨、状态栏、命令面板
 ├─ scripts/deploy.sh            # 前端 + 后端 + systemd + nginx + 冒烟
 ├─ server.py                    # 旧的共享本地后端（8769，不参与部署）
 └─ docs/设计方案.md

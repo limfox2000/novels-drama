@@ -59,14 +59,12 @@ MIN_CONTEXT_WINDOW = 131072
 STAGE_COUNT = 4
 # 生图渠道：
 #   public   = OpenAI 兼容生图 API（地址 + Key）
-#   comfyui  = 原生 ComfyUI（/prompt + /history + /view）
 #   workflow = ComfyUI 控制面板 / 工作流 API（/api/workflow/generate + /api/workflow/result）
-IMAGE_PROFILE_IDS = ("public", "comfyui", "workflow")
+#              私有生图统一走工作流 API；原直连 ComfyUI（/prompt+/history+/view）通道已移除。
+IMAGE_PROFILE_IDS = ("public", "workflow")
 
 
 def default_image_profile(profile_id: str) -> dict[str, Any]:
-    if profile_id == "comfyui":
-        return {"baseUrl": "http://127.0.0.1:8188", "apiKey": "", "model": "", "timeoutSec": 600}
     if profile_id == "workflow":
         return {
             "baseUrl": "",
@@ -143,6 +141,9 @@ def normalize_image_config(value: Any) -> dict[str, Any]:
     image = default_image_config()
     if isinstance(value, dict):
         channel = value.get("activeChannel")
+        # 兼容迁移：旧的直连 ComfyUI 通道已移除，私有生图统一落到工作流 API。
+        if channel == "comfyui":
+            channel = "workflow"
         if channel in IMAGE_PROFILE_IDS:
             image["activeChannel"] = channel
         channels = value.get("channels")
@@ -154,8 +155,6 @@ def normalize_image_config(value: Any) -> dict[str, Any]:
 
 
 def image_ready(profile: dict[str, Any], profile_id: str) -> bool:
-    if profile_id == "comfyui":
-        return bool(profile.get("baseUrl"))
     # public 需要模型 ID；workflow 需要工作流 ID（复用 model 字段）。
     return bool(profile.get("baseUrl") and profile.get("model"))
 
@@ -3691,63 +3690,6 @@ async def test_model_config(request: web.Request) -> web.Response:
         )
 
 
-async def probe_comfyui(base_url: str, timeout: float = 12) -> dict[str, Any]:
-    """探测 ComfyUI：/system_stats 拿版本与设备，/object_info 尽力列出 checkpoint 模型。"""
-    base = normalize_base_url(base_url)
-    if not base:
-        raise UpstreamError("未填写 ComfyUI 服务地址")
-    started = time.time()
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.get(
-                f"{base}/system_stats",
-                headers={"Content-Type": "application/json"},
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as response:
-                if response.status != 200:
-                    body = (await response.content.read(240)).decode("utf-8", "replace")
-                    raise UpstreamError(f"ComfyUI /system_stats HTTP {response.status}: {body.strip()}")
-                data = await response.json(content_type=None)
-        except asyncio.TimeoutError as exc:
-            raise UpstreamError(f"{int(timeout)} 秒内无响应") from exc
-        except aiohttp.ClientError as exc:
-            raise UpstreamError(f"无法连接 ComfyUI：{type(exc).__name__}: {exc}") from exc
-        version = str((data.get("system") or {}).get("comfyui_version") or "")
-        devices: list[dict[str, Any]] = []
-        for dev in data.get("devices") or []:
-            if isinstance(dev, dict):
-                devices.append(
-                    {
-                        "name": str(dev.get("name") or "")[:80],
-                        "type": str(dev.get("type") or "")[:24],
-                        "vramTotal": int(dev.get("vram_total") or 0),
-                    }
-                )
-        checkpoints: list[str] = []
-        try:
-            async with session.get(
-                f"{base}/object_info",
-                headers={"Content-Type": "application/json"},
-                timeout=aiohttp.ClientTimeout(total=max(timeout, 30)),
-            ) as response:
-                if response.status == 200:
-                    info = await response.json(content_type=None)
-                    node = info.get("CheckpointLoaderSimple") or {}
-                    required = (node.get("input") or {}).get("required") or {}
-                    options = required.get("checkpoint_name") or []
-                    if options and isinstance(options[0], list):
-                        checkpoints = [str(x) for x in options[0]][:100]
-        except Exception:  # noqa: BLE001 - checkpoints 只是尽力列举
-            pass
-        return {
-            "comfyVersion": version,
-            "devices": devices,
-            "checkpoints": checkpoints,
-            "latencyMs": int((time.time() - started) * 1000),
-            "baseUrl": base,
-        }
-
-
 async def probe_workflow_api(base_url: str, timeout: float = 12) -> dict[str, Any]:
     """探测工作流 API：GET /api/workflow/list 列出可用 workflow_id。"""
     base = normalize_base_url(base_url)
@@ -3830,20 +3772,6 @@ async def test_image_config(request: web.Request) -> web.Response:
         key = cfg.get("apiKey", "")
     started = time.time()
     try:
-        if channel == "comfyui":
-            info = await probe_comfyui(base_url, timeout=12)
-            return web.json_response(
-                {
-                    "ok": True,
-                    "channel": channel,
-                    "baseUrl": info["baseUrl"],
-                    "latencyMs": info["latencyMs"],
-                    "comfyVersion": info["comfyVersion"],
-                    "devices": info["devices"],
-                    "checkpoints": info["checkpoints"],
-                    "checkpointCount": len(info["checkpoints"]),
-                }
-            )
         if channel == "workflow":
             info = await probe_workflow_api(base_url, timeout=12)
             return web.json_response(
@@ -3972,133 +3900,6 @@ async def generate_image_public(
                     raise UpstreamError(f"下载生图结果 HTTP {response.status}")
                 return await response.read()
     raise UpstreamError("生图响应中没有图片数据（b64_json / url 均缺失）")
-
-
-COMFY_SD_STEPS = 24
-
-
-def comfyui_workflow(
-    checkpoint: str, positive: str, negative: str, width: int, height: int, seed: int
-) -> dict[str, Any]:
-    """默认 SD 基础工作流：checkpoint → CLIP 编码 → KSampler → VAEDecode → SaveImage。"""
-    return {
-        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": checkpoint}},
-        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": positive[:4000], "clip": ["1", 0]}},
-        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": negative[:2000], "clip": ["1", 1]}},
-        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
-        "5": {
-            "class_type": "KSampler",
-            "inputs": {
-                "seed": seed,
-                "steps": COMFY_SD_STEPS,
-                "cfg": 7.0,
-                "sampler_name": "euler",
-                "scheduler": "normal",
-                "denoise": 1.0,
-                "model": ["1", 0],
-                "positive": ["2", 0],
-                "negative": ["3", 0],
-                "latent_image": ["4", 0],
-            },
-        },
-        "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
-        "7": {"class_type": "SaveImage", "inputs": {"filename_prefix": "novels-drama/character", "images": ["6", 0]}},
-    }
-
-
-async def generate_image_comfyui(
-    cfg: dict[str, Any], prompt: str, negative: str, width: int, height: int, timeout: float
-) -> bytes:
-    """ComfyUI 通道：提交默认工作流 → 轮询 /history → /view 取图。"""
-    base = normalize_base_url(cfg.get("baseUrl", ""))
-    if not base:
-        raise UpstreamError("未填写 ComfyUI 服务地址")
-    checkpoint = cfg.get("model", "")
-    async with aiohttp.ClientSession() as session:
-        if not checkpoint:
-            # 未选 checkpoint：从 /object_info 取第一个可用模型
-            try:
-                async with session.get(
-                    f"{base}/object_info", timeout=aiohttp.ClientTimeout(total=30)
-                ) as response:
-                    if response.status == 200:
-                        info = await response.json(content_type=None)
-                        node = info.get("CheckpointLoaderSimple") or {}
-                        options = ((node.get("input") or {}).get("required") or {}).get("checkpoint_name") or []
-                        if options and isinstance(options[0], list) and options[0]:
-                            checkpoint = str(options[0][0])
-            except Exception:  # noqa: BLE001 - 自动选型只是尽力而为
-                pass
-        if not checkpoint:
-            raise UpstreamError("未选择 ComfyUI checkpoint，且无法从 /object_info 自动获取")
-        seed = int(time.time() * 1000) % (2**32)
-        workflow = comfyui_workflow(checkpoint, prompt, negative, width, height, seed)
-        client_id = f"novels-drama-{uuid.uuid4().hex[:8]}"
-        try:
-            async with session.post(
-                f"{base}/prompt",
-                json={"prompt": workflow, "client_id": client_id},
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as response:
-                body_text = await response.text()
-                if response.status != 200:
-                    raise UpstreamError(f"ComfyUI /prompt HTTP {response.status}: {body_text[:300]}")
-                queued = json.loads(body_text)
-        except aiohttp.ClientError as exc:
-            raise UpstreamError(f"无法连接 ComfyUI：{type(exc).__name__}: {exc}") from exc
-        except asyncio.TimeoutError as exc:
-            raise UpstreamError("提交 ComfyUI 任务超时") from exc
-        except json.JSONDecodeError as exc:
-            raise UpstreamError(f"ComfyUI /prompt 返回非 JSON：{body_text[:200]}") from exc
-        prompt_id = str(queued.get("prompt_id") or "")
-        if not prompt_id:
-            raise UpstreamError(f"ComfyUI 未返回 prompt_id：{json.dumps(queued, ensure_ascii=False, default=str)[:300]}")
-        deadline = time.monotonic() + max(60, timeout)
-        while time.monotonic() < deadline:
-            await asyncio.sleep(1.2)
-            try:
-                async with session.get(
-                    f"{base}/history/{prompt_id}", timeout=aiohttp.ClientTimeout(total=15)
-                ) as response:
-                    if response.status != 200:
-                        continue
-                    history = await response.json(content_type=None)
-            except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError):
-                continue
-            entry = history.get(prompt_id) or {}
-            outputs = entry.get("outputs") or {}
-            image_ref: dict[str, Any] | None = None
-            for node_output in outputs.values():
-                for image in node_output.get("images") or []:
-                    if isinstance(image, dict):
-                        image_ref = image
-                        break
-                if image_ref:
-                    break
-            if image_ref is None:
-                status = entry.get("status") or {}
-                if status.get("status_str") == "error":
-                    messages = status.get("messages") or []
-                    detail = next((m for m in messages if m and m[0] == "execution_error"), None)
-                    raise UpstreamError(
-                        f"ComfyUI 执行失败：{json.dumps(detail, ensure_ascii=False, default=str)[:300]}"
-                    )
-                continue
-            params = {
-                "filename": image_ref.get("filename", ""),
-                "subfolder": image_ref.get("subfolder", ""),
-                "type": image_ref.get("type", "output"),
-            }
-            async with session.get(
-                f"{base}/view", params=params, timeout=aiohttp.ClientTimeout(total=120)
-            ) as response:
-                if response.status != 200:
-                    raise UpstreamError(f"下载 ComfyUI 图片 HTTP {response.status}")
-                data = await response.read()
-            if not data:
-                raise UpstreamError("ComfyUI 返回了空图片")
-            return data
-        raise UpstreamError(f"ComfyUI 在 {int(max(60, timeout))} 秒内未完成渲染")
 
 
 def workflow_aspect_ratio(width: int, height: int) -> str:
@@ -4244,8 +4045,6 @@ async def generate_character_image(request: web.Request) -> web.Response:
         body.get("channel") if body.get("channel") in IMAGE_PROFILE_IDS else image_cfg.get("activeChannel", "public")
     )
     cfg = (image_cfg.get("channels") or {}).get(channel) or default_image_profile(channel)
-    if channel == "comfyui" and not cfg.get("baseUrl"):
-        raise web.HTTPBadRequest(text="ComfyUI 通道未配置服务地址")
     if channel == "workflow" and not (cfg.get("baseUrl") and cfg.get("model")):
         raise web.HTTPBadRequest(text="工作流 API 通道未配置服务地址或工作流 ID")
     size = str(body.get("size") or "1024x1024")
@@ -4261,10 +4060,7 @@ async def generate_character_image(request: web.Request) -> web.Response:
         request_key = hashlib.sha256(f"{character_id}:{composed_prompt}:{size}".encode()).hexdigest()[:24]
     async with get_lock(f"img:{request_key}"):
         started = time.time()
-        if channel == "comfyui":
-            png = await generate_image_comfyui(cfg, composed_prompt, composed_negative, width, height, timeout)
-            used_model = str(cfg.get("model") or "auto")
-        elif channel == "workflow":
+        if channel == "workflow":
             png = await generate_image_workflow(
                 cfg, composed_prompt, composed_negative, width, height, timeout
             )
