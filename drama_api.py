@@ -945,6 +945,7 @@ async def upstream_chat(
     disable_thinking: bool | None = None,
     thinking_strategy: str = "",
     image_data_url: str = "",
+    image_data_urls: list[str] | None = None,
 ) -> tuple[str, int, int]:
     base = normalize_base_url(str(config.get("baseUrl", "")))
     if not base:
@@ -955,14 +956,16 @@ async def upstream_chat(
     url = f"{base}/v1/responses" if protocol == "responses" else f"{base}/v1/chat/completions"
     disable = bool(config.get("disableThinking")) if disable_thinking is None else bool(disable_thinking)
     strategies = thinking_strategy_order(config, thinking_strategy) if disable else [""]
+    # 多图入口：单图参数与之合并，保持旧调用方不变。
+    image_urls = ([image_data_url] if image_data_url else []) + list(image_data_urls or [])
 
     def build_payload(strategy: str) -> dict[str, Any]:
         if protocol == "responses":
             content: Any = user
-            if image_data_url:
+            if image_urls:
                 content = [
                     {"type": "input_text", "text": user},
-                    {"type": "input_image", "image_url": image_data_url},
+                    *[{"type": "input_image", "image_url": item} for item in image_urls],
                 ]
             payload: dict[str, Any] = {
                 "model": config["model"],
@@ -974,10 +977,10 @@ async def upstream_chat(
                 payload["instructions"] = system
         else:
             user_content: Any = user
-            if image_data_url:
+            if image_urls:
                 user_content = [
                     {"type": "text", "text": user},
-                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                    *[{"type": "image_url", "image_url": {"url": item}} for item in image_urls],
                 ]
             payload = {
                 "model": config["model"],
@@ -1286,9 +1289,9 @@ SYNTH_SYSTEM = """你是「选角导演」的第二轮定稿。根据采证结�
 硬规则：
 1. 只能处理给出的候选人物，不新增人物、不改动候选主名；别名可以继承采证。
 2. stated 信息只能来自采证证据；inferred 必须是从身份、年龄、性格、时代进行的合理推敲，并写清依据。
-3. 视觉定稿必须具体可拍：脸型、五官、发型、体型、肤色、服装、配饰、标志物、气质、色彩、时代风格。
+3. 视觉定稿必须具体可拍：人种/民族/地域外貌、脸型、五官、发型、体型、肤色、服装、配饰、标志物、气质、色彩、时代风格。
 4. 至少覆盖 8 个视觉维度；anchors 给 3–6 条跨镜头一致性锚点；negativePrompt 给 1 条负向提示。
-5. description 用中文写 80–180 字。imagePrompt 用英文逗号短语，可直接用于生图；不要写镜头、动作或剧情。
+5. description 用中文写 80–180 字。imagePrompt 用英文逗号短语，可直接用于生图，必须以人种/地域外貌特征开头（如 chinese, east asian features）；不要写镜头、动作或剧情。人种绝不允许缺失或含糊——这是设定图的第一要素。
 6. 没有依据的视觉细节必须标为 inferred，不要伪装成原文事实。
 7. 主要人物（roleHint 为 protagonist 或 antagonist，或 mentions ≥ 3）必须输出 stages：按时间顺序给出该人物在各全书阶段的演变，每个阶段一条，含 title（阶段主题，≤16 字）与 state（该阶段的身份处境、外形状态与心境，60–120 字，具体可拍）。配角与客串输出 "stages": []。
 8. 只输出一个 JSON 对象，不要 Markdown、不要解释。
@@ -1324,6 +1327,7 @@ SYNTH_SYSTEM = """你是「选角导演」的第二轮定稿。根据采证结�
         "aura": "气质与神态",
         "palette": "主色与配色",
         "eraStyle": "时代/地域风格",
+        "ethnicity": "人种/民族/地域外貌，如 East Asian / Chinese / Western European",
         "description": "中文整体形象描述 80–180 字",
         "imagePrompt": "English comma-separated image prompt",
         "negativePrompt": "negative prompt",
@@ -1341,6 +1345,7 @@ SYNTH_SYSTEM = """你是「选角导演」的第二轮定稿。根据采证结�
 SYNTH_USER_TEMPLATE = """【人物定稿批次 {batch}/{total} · 全书共 {stageCount} 个阶段】
 以下是从全书中归并出的候选人物采证。请逐个完成定稿；candidateId 必须原样返回。
 主要人物（roleHint 为 protagonist/antagonist 或 mentions ≥ 3）输出各阶段演变 stages（stage 编号 1 到 {stageCount}，按时间顺序；某阶段无实质变化可跳过该编号）；配角输出空数组。
+原文为中文的故事，人物默认为中国/东亚人种（chinese, east asian features），除非采证明确说明不同；外国人角色必须在 ethnicity 与 imagePrompt 中写明具体人种。
 
 <candidates>
 {candidates}
@@ -1781,8 +1786,8 @@ def normalize_visual(value: Any) -> dict[str, Any] | None:
         return None
     fields = (
         "face", "hair", "eyes", "body", "skin", "wardrobe", "accessories",
-        "signatureProp", "aura", "palette", "eraStyle", "description",
-        "imagePrompt", "negativePrompt",
+        "signatureProp", "aura", "palette", "eraStyle", "ethnicity",
+        "description", "imagePrompt", "negativePrompt",
     )
     visual = {name: text_value(value.get(name), 700) for name in fields}
     provenance = value.get("provenance")
@@ -2887,10 +2892,33 @@ def merge_negative_terms(*parts: str) -> str:
     return ", ".join(terms)
 
 
-def compose_character_prompt(prompt: str, style: str) -> str:
-    """人物设定图提示词：画风 + 形象定稿 + 多视图版式。"""
+# 人种/地域外貌关键词：设定图提示词里一个都没有时，默认补东亚人种特征。
+# 本工具处理的是中文小说——「徐太太」生成欧美脸是重大错误。旧档案没写人种的，
+# 中文故事默认中国人；分析阶段已明确给出西方人种的定稿，imagePrompt 必然带
+# western/european 等词，不会触发补写。
+ETHNICITY_KEYWORDS = (
+    "chinese", "east asian", "asian", "japanese", "korean",
+    "western", "european", "american", "african", "indian",
+    "caucasian", "latino", "hispanic", "middle eastern", "southeast asian",
+    "eurasian",
+)
+
+
+def compose_character_prompt(prompt: str, style: str, ethnicity: str = "") -> str:
+    """人物设定图提示词：画风 + 形象定稿 + 多视图版式。
+
+    人种守门：显式传入 ethnicity（新档案的 visual.ethnicity）以其为准；
+    否则提示词里没有任何人种关键词时默认补「中国/东亚人」。
+    """
     style = text_value(style, 200) or DEFAULT_IMAGE_STYLE
-    return f"{REFERENCE_SHEET_PREFIX} {style}. {text_value(prompt, 1200)}. {REFERENCE_SHEET_SUFFIX}"
+    prompt_text = text_value(prompt, 1200)
+    hint = text_value(ethnicity, 80)
+    lowered = prompt_text.lower()
+    if not hint and not any(keyword in lowered for keyword in ETHNICITY_KEYWORDS):
+        hint = "chinese, east asian features"
+    if hint and hint.lower() not in lowered:
+        prompt_text = f"{hint}, {prompt_text}"
+    return f"{REFERENCE_SHEET_PREFIX} {style}. {prompt_text}. {REFERENCE_SHEET_SUFFIX}"
 
 
 def compose_scene_plate_prompt(prompt: str) -> str:
@@ -5454,6 +5482,118 @@ async def review_image(request: web.Request) -> web.Response:
     )
 
 
+# ── 画风与人物设计偏好反推 ─────────────────────────
+# 用户给 1–4 张参考图，模型反推：四维画风组合（与前端 stylePresets 的 id 对齐）
+# + 组合表达不了的自由画风补充 + 中文人物设计偏好。结果只回给前端，不落盘。
+STYLE_ANALYSIS_IMAGES_LIMIT = 4
+STYLE_ANALYSIS_GROUPS = {
+    "medium": ["anime", "chinese-comic", "american-toon", "3d-animation", "cgi-real", "live-action", "ink", "storybook", "comic", "stop-motion", "pixel"],
+    "genre": ["costume", "wuxia", "urban", "mystery", "scifi", "fantasy", "campus", "rural", "war", "republican"],
+    "era": ["hk90", "shaw80", "jp-drama", "hollywood", "cn-drama", "kdrama", "euro-film"],
+    "texture": ["film", "low-sat", "neon", "warm", "cold", "soft", "vivid", "chiaroscuro"],
+}
+STYLE_ANALYSIS_SYSTEM = (
+    "你是资深影视动画美术总监。用户给出 1-4 张参考图（可能来自其他影视/动画/插画作品），"
+    "请反推这个项目应该采用的统一画风与人物设计偏好，用于后续生成统一风格的分镜与角色设定图。"
+    "只输出一个 JSON 对象，不要输出其他文字。"
+)
+STYLE_ANALYSIS_USER = """参考图共 {count} 张，请综合它们共同的视觉倾向（不是逐张描述）。
+
+画风四维组合的可选值（每维最多选一个，选不出就给空字符串）：
+- medium（呈现媒介）: {medium}
+- genre（题材底色）: {genre}
+- era（年代地域）: {era}
+- texture（影像质感）: {texture}
+
+只输出 JSON：
+{{"styleSelection": {{"medium": "...", "genre": "...", "era": "...", "texture": "..."}},
+ "customStyle": "组合表达不了的补充画风描述，英文逗号短语，可为空字符串，不超过120字符",
+ "characterPreferences": "人物设计偏好：中文 2-4 句，覆盖体型比例、脸型五官、发型、服装质感、色彩倾向、年龄感与气质，避免复述剧情",
+ "rationale": "一句中文说明这样选择的依据"}}"""
+
+
+def normalize_style_analysis(raw: dict[str, Any]) -> dict[str, Any]:
+    """把模型输出收敛成前端可直接使用的结构：非法维度值直接丢弃。"""
+    selection_raw = raw.get("styleSelection") if isinstance(raw.get("styleSelection"), dict) else {}
+    selection: dict[str, str] = {}
+    for group_id, allowed in STYLE_ANALYSIS_GROUPS.items():
+        value = str(selection_raw.get(group_id) or "").strip().lower()
+        if value in allowed:
+            selection[group_id] = value
+    return {
+        "styleSelection": selection,
+        "customStyle": text_value(raw.get("customStyle"), 120),
+        "characterPreferences": text_value(raw.get("characterPreferences"), 600),
+        "rationale": text_value(raw.get("rationale"), 200),
+    }
+
+
+async def analyze_style(request: web.Request) -> web.Response:
+    """无状态画风反推：1-4 张参考图 → 四维画风组合 + 自由画风补充 + 人物设计偏好。
+
+    图片只在内存里中转给上游，不落服务器磁盘；结果由浏览器保存进项目设定。
+    """
+    body = await json_body(request)
+    images = body.get("images")
+    if not isinstance(images, list) or not (1 <= len(images) <= STYLE_ANALYSIS_IMAGES_LIMIT):
+        raise web.HTTPBadRequest(text=f"请提供 1-{STYLE_ANALYSIS_IMAGES_LIMIT} 张参考图")
+    config = load_config()
+    if not config.get("baseUrl") or not config.get("model"):
+        raise web.HTTPBadRequest(text="文本模型未配置，无法反推画风")
+
+    data_urls: list[str] = []
+    for index, item in enumerate(images, 1):
+        if not isinstance(item, str) or not item.strip():
+            raise web.HTTPBadRequest(text=f"第 {index} 张参考图不是合法的图片数据")
+        blob, mime = decode_image_payload({"image": item.strip()})
+        data_urls.append(f"data:{mime};base64,{base64.b64encode(blob).decode()}")
+
+    user_prompt = STYLE_ANALYSIS_USER.format(
+        count=len(data_urls),
+        medium=", ".join(STYLE_ANALYSIS_GROUPS["medium"]),
+        genre=", ".join(STYLE_ANALYSIS_GROUPS["genre"]),
+        era=", ".join(STYLE_ANALYSIS_GROUPS["era"]),
+        texture=", ".join(STYLE_ANALYSIS_GROUPS["texture"]),
+    )
+    started = time.time()
+    try:
+        text, prompt_tokens, completion_tokens = await upstream_chat(
+            config,
+            STYLE_ANALYSIS_SYSTEM,
+            user_prompt,
+            max_tokens=min(2048, int(config.get("maxOutputTokens") or 2048)),
+            temperature=0.3,
+            disable_thinking=bool(config.get("disableThinking")),
+            image_data_urls=data_urls,
+        )
+    except UpstreamError as exc:
+        message = str(exc)
+        hint = ""
+        if exc.status in (400, 422) and re.search(r"image|vision|multimodal|content", message, re.I):
+            hint = "（当前文本模型可能不支持图片输入，请换用带视觉能力的模型）"
+        raise web.HTTPBadGateway(text=f"画风反推失败：{message}{hint}") from exc
+    except asyncio.TimeoutError as exc:
+        raise web.HTTPGatewayTimeout(text="画风反推超时：模型响应过慢") from exc
+
+    try:
+        parsed = parse_json_object(text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise web.HTTPBadGateway(
+            text=f"画风反推结果不是合法 JSON：{exc}；原始输出前 200 字：{text[:200]}"
+        ) from exc
+
+    result = normalize_style_analysis(parsed)
+    return web.json_response(
+        {
+            **result,
+            "images": len(data_urls),
+            "model": str(config.get("model") or ""),
+            "latencyMs": int((time.time() - started) * 1000),
+            "createdAt": now_ms(),
+        }
+    )
+
+
 async def generate_character_image(request: web.Request) -> web.Response:
     """无状态人物参考图：只做生图中转，不读项目、不落盘。
 
@@ -5465,7 +5605,7 @@ async def generate_character_image(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="缺少生图提示词；请先完成形象定稿分析")
     negative = str(body.get("negativePrompt") or "").strip()
     character_id = str(body.get("characterId") or "character").strip()[:64]
-    composed_prompt = compose_character_prompt(prompt, str(body.get("style") or ""))
+    composed_prompt = compose_character_prompt(prompt, str(body.get("style") or ""), str(body.get("ethnicity") or ""))
     composed_negative = f"{negative}, {REFERENCE_NEGATIVE}" if negative else REFERENCE_NEGATIVE
     return await _relay_image(
         body,
@@ -5758,6 +5898,7 @@ def create_app() -> web.Application:
     app.router.add_post("/api/drama/video-task", create_video_task)
     app.router.add_get("/api/drama/storyboard/skill", get_storyboard_skill)
     app.router.add_post("/api/drama/image-review", review_image)
+    app.router.add_post("/api/drama/style-analysis", analyze_style)
     app.router.add_get("/api/drama/jobs/{job_id}", get_job)
     app.router.add_get("/api/drama/jobs/{job_id}/result", get_job_result)
     app.router.add_post("/api/drama/jobs/{job_id}/cancel", cancel_job)

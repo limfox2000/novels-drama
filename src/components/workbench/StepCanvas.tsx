@@ -93,6 +93,7 @@ export function StepCanvas({
             onNotify={onNotify}
             onSaveStyle={server.saveProjectSettings}
             onSaveSettings={server.saveProjectSettings}
+            onAnalyzeStyle={server.analyzeStyle}
           />
         )}
         {step === 'casting' && (

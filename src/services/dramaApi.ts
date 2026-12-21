@@ -255,6 +255,8 @@ export interface CharacterImageRequest {
   prompt: string;
   negativePrompt?: string;
   style?: string;
+  /** 人种/地域外貌（来自 visual.ethnicity）；服务端以此为准，缺省时按中文故事默认补东亚人。 */
+  ethnicity?: string;
   channel?: ImageChannel;
   size?: string;
   requestId?: string;
@@ -325,6 +327,20 @@ export interface ImageReview {
   latencyMs: number;
   promptTokens: number;
   completionTokens: number;
+  createdAt: number;
+}
+
+/** 画风反推结果：四维组合与前端 stylePresets 的 id 对齐，可直接 composeStyle 应用。 */
+export interface StyleAnalysisResult {
+  styleSelection: Partial<Record<'medium' | 'genre' | 'era' | 'texture', string>>;
+  /** 四维组合表达不了的补充描述（英文短语），可为空。 */
+  customStyle: string;
+  /** 人物设计偏好（中文）：体型比例、脸型五官、发型、服装、色彩、气质等。 */
+  characterPreferences: string;
+  rationale: string;
+  images: number;
+  model: string;
+  latencyMs: number;
   createdAt: number;
 }
 
@@ -828,6 +844,8 @@ export interface VisualProfile {
   aura: string;
   palette: string;
   eraStyle: string;
+  /** 人种/民族/地域外貌（如 East Asian / Chinese）；旧档案可能缺省。 */
+  ethnicity?: string;
   description: string;
   imagePrompt: string;
   negativePrompt: string;
@@ -1193,6 +1211,16 @@ export const dramaApi = {
   /** 图片评价：把生成结果交给带视觉能力的文本模型，返回评分与修改建议。 */
   reviewImage: (body: ImageReviewRequest, timeoutMs = 180_000) =>
     request<ImageReview>('/api/drama/image-review', { method: 'POST', body: JSON.stringify(body) }, timeoutMs),
+  /**
+   * 画风反推：1-4 张参考图 → 四维画风组合 + 自由画风补充 + 人物设计偏好。
+   * 无状态中转：图片只在内存里送上游，结果由浏览器保存进项目设定。
+   */
+  analyzeStyle: (images: string[], timeoutMs = 180_000) =>
+    request<StyleAnalysisResult>(
+      '/api/drama/style-analysis',
+      { method: 'POST', body: JSON.stringify({ images }) },
+      timeoutMs,
+    ),
   /**
    * 修图纯中转：原图 + 修改指令 → 新 PNG。
    * 公共渠道走 images/edits（同一模型）；工作流渠道走独立的 editModel 工作流。

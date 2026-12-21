@@ -12,6 +12,7 @@ import {
   type GeneratedSceneImage,
   type Health,
   type ImageReview,
+  type StyleAnalysisResult,
   type ImageConfigPatch,
   type ImageTestResult,
   type JobStatus,
@@ -961,6 +962,8 @@ export function useDramaServer() {
         prompt,
         negativePrompt: joinPrompt(character?.visual?.negativePrompt, patch?.negativeAdd),
         style: project.imageStyle ?? '',
+        // 人种守门：新档案带 visual.ethnicity；旧档案缺省时服务端默认补东亚人种。
+        ethnicity: character?.visual?.ethnicity ?? '',
         requestId: `${project.id}:${characterId}:${Date.now()}`,
       });
     },
@@ -1077,6 +1080,14 @@ export function useDramaServer() {
     },
     [],
   );
+
+  /** 画风反推：1-4 张参考图 → 四维画风组合 + 自由画风补充 + 人物设计偏好。 */
+  const analyzeStyle = useCallback(async (images: string[]): Promise<StyleAnalysisResult> => {
+    if (stateRef.current.online === false) throw new Error('分析服务未连接，请先恢复服务器连接');
+    const ready = images.map((item) => item.trim()).filter(Boolean);
+    if (!ready.length) throw new Error('请先选择 1-4 张参考图');
+    return dramaApi.analyzeStyle(ready);
+  }, []);
 
   /* ───────────────────────── 分镜：按场生成，逐场可续跑 ───────────────────────── */
 
@@ -1513,6 +1524,7 @@ export function useDramaServer() {
     editSceneImage,
     reviewCharacterImage,
     reviewSceneImage,
+    analyzeStyle,
     generateStoryboardScene,
     saveStoryboard,
     readStoryboard,

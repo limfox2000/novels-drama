@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   BookOpenText,
@@ -7,6 +7,7 @@ import {
   Clock3,
   Cpu,
   FileText,
+  Image as ImageIcon,
   Layers,
   ListChecks,
   Loader2,
@@ -27,6 +28,7 @@ import {
   type DramaProject,
   type ModelConfig,
   type SourceData,
+  type StyleAnalysisResult,
 } from '@/services/dramaApi';
 import {
   STYLE_GROUPS,
@@ -61,6 +63,7 @@ export function SetupStage({
   onNotify,
   onSaveStyle,
   onSaveSettings,
+  onAnalyzeStyle,
 }: {
   project: DramaProject | null;
   source: SourceData | null;
@@ -80,6 +83,7 @@ export function SetupStage({
     projectId: string,
     settings: { overallSetting?: string },
   ) => Promise<unknown>;
+  onAnalyzeStyle: (images: string[]) => Promise<StyleAnalysisResult>;
 }) {
   const step = STEP_MAP.setup;
 
@@ -180,6 +184,14 @@ export function SetupStage({
       {project && (
         <StyleBar
           project={project}
+          online={online}
+          onAnalyzeStyle={onAnalyzeStyle}
+          onAppendPreferences={(text) =>
+            onSaveSettings(project.id, {
+              overallSetting: appendPreferences(project.overallSetting, text),
+            })
+          }
+          onNotify={onNotify}
           onSave={(value) =>
             onSaveStyle(project.id, { imageStyle: value })
               .then(() => onNotify(value ? `画风已保存：${styleLabelOf(value)}；重新生成参考图后生效` : '画风已恢复默认'))
@@ -465,11 +477,28 @@ function SettingCard({
 
 /* ───────────────────────── 统一画风 ───────────────────────── */
 
+/** 人物设计偏好并入整体设定：已存在同段就替换，避免反复点击越拼越长。 */
+const PREFERENCES_MARKER = '【人物设计偏好 · 参考图反推】';
+
+function appendPreferences(existing: string | undefined, text: string): string {
+  const base = (existing ?? '').split(PREFERENCES_MARKER)[0].trim();
+  const combined = base ? `${base}\n\n${PREFERENCES_MARKER}\n${text}` : `${PREFERENCES_MARKER}\n${text}`;
+  return combined.slice(0, MAX_SETTING_CHARS);
+}
+
 function StyleBar({
   project,
+  online,
+  onAnalyzeStyle,
+  onAppendPreferences,
+  onNotify,
   onSave,
 }: {
   project: DramaProject;
+  online: boolean | null;
+  onAnalyzeStyle: (images: string[]) => Promise<StyleAnalysisResult>;
+  onAppendPreferences: (text: string) => Promise<unknown>;
+  onNotify: (message: string) => void;
   onSave: (style: string) => Promise<void>;
 }) {
   const [draft, setDraft] = useState(project.imageStyle ?? '');
@@ -478,6 +507,12 @@ function StyleBar({
     () => draft.trim() !== '' && !isComposedStyle(draft),
   );
   const [saving, setSaving] = useState(false);
+  // 参考图反推：1-4 张 data URL + 分析状态与结果。
+  const [refs, setRefs] = useState<string[]>([]);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analysis, setAnalysis] = useState<StyleAnalysisResult | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const value = project.imageStyle ?? '';
@@ -510,6 +545,67 @@ function StyleBar({
   const applyCustom = () => {
     setCustomDraft(customDraft.slice(0, STYLE_PROMPT_LIMIT));
     void apply(customDraft);
+  };
+
+  /* ── 参考图反推：选 1-4 张图，让模型反推画风组合与人物设计偏好 ── */
+  const addRefFiles = (files: FileList | null) => {
+    if (!files?.length) return;
+    const images = Array.from(files).filter((file) => file.type.startsWith('image/'));
+    if (!images.length) {
+      onNotify('请选择图片文件');
+      return;
+    }
+    const room = 4 - refs.length;
+    if (room <= 0) {
+      onNotify('参考图最多 4 张，请先移除再添加');
+      return;
+    }
+    const picked = images.slice(0, room);
+    let pending = picked.length;
+    const loaded: string[] = [];
+    for (const file of picked) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') loaded.push(reader.result);
+        pending -= 1;
+        if (pending === 0) setRefs((previous) => [...previous, ...loaded].slice(0, 4));
+      };
+      reader.onerror = () => {
+        pending -= 1;
+        if (pending === 0) setRefs((previous) => [...previous, ...loaded].slice(0, 4));
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const analyze = async () => {
+    if (analyzing || !refs.length) return;
+    setAnalyzing(true);
+    setAnalysisError(null);
+    try {
+      const result = await onAnalyzeStyle(refs);
+      setAnalysis(result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setAnalysisError(message);
+      onNotify('画风反推失败');
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const resultSelection = analysis?.styleSelection ?? {};
+  const hasSelection = Object.keys(resultSelection).length > 0;
+  const applyRecommendation = () => {
+    if (!analysis) return;
+    const composed = hasSelection ? composeStyle(resultSelection) : '';
+    const combined = analysis.customStyle
+      ? [composed, analysis.customStyle].filter(Boolean).join(', ')
+      : composed;
+    if (!combined) return;
+    setCustomOpen(false);
+    void apply(combined.slice(0, STYLE_PROMPT_LIMIT));
+    onNotify(`已应用反推画风：${styleLabelOf(combined)}`);
   };
 
   return (
@@ -616,6 +712,159 @@ function StyleBar({
             <span className="text-[9px] text-bone-500">
               四个维度均可留空；全部留空使用默认 2D 动画。修改后重新生成参考图生效。
             </span>
+          </div>
+        )}
+      </div>
+
+      {/* 参考图反推：给 1-4 张图，AI 反推统一画风与人物设计偏好 */}
+      <div className="mt-2.5 border-t border-bone-100/[0.06] pt-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono text-[8.5px] tracking-[0.16em] text-bone-500">STYLE REF · 参考图反推</span>
+          <span className="text-[9px] text-bone-500/80">1-4 张参考图，AI 反推画风组合与人物设计偏好</span>
+          <div className="ml-auto flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={refs.length >= 4}
+              title="支持一次多选；最多 4 张"
+              className="wb-focus flex h-6 items-center gap-1 rounded-[4px] border border-bone-100/[0.12] px-2 text-[9.5px] text-bone-300 transition-colors hover:border-bone-100/30 hover:text-bone-100 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <ImageIcon className="h-2.5 w-2.5" /> 选择图片
+            </button>
+            <button
+              type="button"
+              onClick={() => void analyze()}
+              disabled={!refs.length || analyzing || online !== true}
+              title={
+                online !== true
+                  ? '分析服务未连接'
+                  : refs.length
+                    ? '把参考图交给视觉模型，反推画风与人物偏好'
+                    : '先选择 1-4 张参考图'
+              }
+              className="wb-focus flex h-6 items-center gap-1 rounded-[4px] border border-ember-400/30 px-2 text-[9.5px] text-ember-200 transition-colors hover:border-ember-400/60 hover:bg-ember-400/[0.08] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {analyzing ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Sparkles className="h-2.5 w-2.5" />}
+              {analyzing ? '反推中…' : 'AI 反推画风'}
+            </button>
+          </div>
+        </div>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={(event) => {
+            addRefFiles(event.target.files);
+            event.target.value = '';
+          }}
+        />
+
+        {refs.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {refs.map((dataUrl, index) => (
+              <span key={`${index}-${dataUrl.slice(-16)}`} className="group relative">
+                <img
+                  src={dataUrl}
+                  alt={`参考图 ${index + 1}`}
+                  className="h-14 w-20 rounded-[4px] border border-bone-100/[0.12] object-cover"
+                />
+                <button
+                  type="button"
+                  onClick={() => setRefs((previous) => previous.filter((_, i) => i !== index))}
+                  title="移除这张参考图"
+                  className="wb-focus absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full border border-bone-100/20 bg-ink-950/90 text-[8px] text-bone-300 opacity-0 transition-opacity group-hover:opacity-100"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {analysisError && (
+          <p className="mt-2 break-words text-[9.5px] leading-4 text-rust-300/90">{analysisError}</p>
+        )}
+
+        {analysis && (
+          <div className="mt-2 rounded-[6px] border border-jade-400/20 bg-jade-400/[0.03] px-3 py-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-[8px] tracking-[0.14em] text-jade-300/80">ANALYSIS · 反推结果</span>
+              <span className="font-mono text-[8px] text-bone-500/70">
+                {analysis.model} · {Math.round(analysis.latencyMs / 1000)}s · {analysis.images} 张
+              </span>
+            </div>
+            {analysis.rationale && (
+              <p className="mt-1.5 text-[10px] leading-4 text-bone-400">{analysis.rationale}</p>
+            )}
+
+            <div className="mt-2 space-y-1">
+              {STYLE_GROUPS.map((group) => {
+                const presetId = resultSelection[group.id];
+                if (!presetId) return null;
+                const preset = group.presets.find((row) => row.id === presetId);
+                if (!preset) return null;
+                return (
+                  <div key={group.id} className="flex items-center gap-2">
+                    <span className="w-[52px] shrink-0 font-mono text-[8px] text-bone-500">{group.label}</span>
+                    <span className="rounded-[4px] border border-ember-400/35 bg-ember-400/[0.08] px-2 py-0.5 text-[10px] text-ember-200">
+                      {preset.label}
+                    </span>
+                  </div>
+                );
+              })}
+              {analysis.customStyle && (
+                <div className="mt-1 break-words rounded-[4px] border border-bone-100/[0.09] bg-white/[0.02] px-2 py-1 font-mono text-[8.5px] leading-4 text-bone-300">
+                  {analysis.customStyle}
+                </div>
+              )}
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={applyRecommendation}
+                disabled={saving || (!hasSelection && !analysis.customStyle)}
+                className="wb-focus h-6 rounded-[4px] border border-jade-400/35 px-2 text-[9.5px] text-jade-200 transition-colors hover:bg-jade-400/[0.08] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                应用推荐画风
+              </button>
+              {analysis.customStyle && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomDraft(analysis.customStyle);
+                    setCustomOpen(true);
+                  }}
+                  className="wb-focus h-6 rounded-[4px] border border-bone-100/[0.12] px-2 text-[9.5px] text-bone-300 transition-colors hover:border-bone-100/30 hover:text-bone-100"
+                >
+                  补充描述填入自由画风
+                </button>
+              )}
+              {analysis.characterPreferences && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    void onAppendPreferences(analysis.characterPreferences)
+                      .then(() => onNotify('人物设计偏好已并入项目整体设定，记得保存整体设定'))
+                      .catch((error) => onNotify(error instanceof Error ? error.message : '并入失败'))
+                  }
+                  className="wb-focus h-6 rounded-[4px] border border-ember-400/30 px-2 text-[9.5px] text-ember-200 transition-colors hover:bg-ember-400/[0.08] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  人物偏好并入整体设定
+                </button>
+              )}
+            </div>
+
+            {analysis.characterPreferences && (
+              <p className="mt-2 border-t border-jade-400/15 pt-2 text-[10px] leading-4 text-bone-300">
+                <span className="font-mono text-[8px] tracking-[0.12em] text-bone-500">人物设计偏好 · </span>
+                {analysis.characterPreferences}
+              </p>
+            )}
           </div>
         )}
       </div>
