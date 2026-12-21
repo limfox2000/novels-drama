@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全问题 / Security
+    url: https://github.com/limfox2000/novels-drama/security/advisories/new
+    about: 请私下报告漏洞，不要公开提交 Issue。
+  - name: 使用与设计文档
+    url: https://github.com/limfox2000/novels-drama/blob/main/docs/设计方案.md
+    about: 提交前可先查阅设计方案与开发进度文档。

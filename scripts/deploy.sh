@@ -29,6 +29,9 @@ ORIGIN="${ORIGIN%/}"
 API_APP_DIR="${DEPLOY_API_DIR:-/home/ubuntu/novels-drama-api}"
 API_DATA_DIR="${DEPLOY_API_DATA_DIR:-/home/ubuntu/novels-drama-data}"
 API_PORT="${DEPLOY_API_PORT:-8770}"
+# 目标站点的 nginx 配置与 server_name（默认用 DEPLOY_HOST；可用环境变量覆盖）
+NGINX_SITE="${DEPLOY_NGINX_SITE:-/etc/nginx/sites-enabled/stock-analysis}"
+SERVER_NAME="${DEPLOY_SERVER_NAME:-$DEPLOY_HOST}"
 
 if ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new "$TARGET" true 2>/dev/null; then
   SSH=(ssh -o StrictHostKeyChecking=accept-new "$TARGET")
@@ -129,7 +132,7 @@ location /novels-drama-api/ {
 }
 NGINX
 
-NGINX_RESULT="$("${SSH[@]}" "sudo -n python3 - /etc/nginx/sites-enabled/stock-analysis" <<'PY'
+NGINX_RESULT="$("${SSH[@]}" "sudo -n python3 - '${NGINX_SITE}' '${SERVER_NAME}'" <<'PY'
 import shutil
 import subprocess
 import sys
@@ -137,6 +140,7 @@ import time
 from pathlib import Path
 
 site = Path(sys.argv[1])
+server_name = sys.argv[2]
 marker = "include /etc/nginx/snippets/novels-drama-api.conf;"
 text = site.read_text(encoding="utf-8")
 if marker in text:
@@ -154,7 +158,7 @@ for index, line in enumerate(lines):
     while end < len(lines) and lines[end].strip() != "}":
         end += 1
     block = "".join(lines[index + 1 : end])
-    if "server_name 106.54.55.38;" in block and (
+    if f"server_name {server_name};" in block and (
         "listen 80;" in block or "listen 443 ssl;" in block
     ):
         out.append("    # novels-drama API（自动添加，勿手改）\n")
